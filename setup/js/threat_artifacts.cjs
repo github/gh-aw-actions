@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const bundleReader = require("./threat_bundle_diff.cjs");
+const { redactBuiltInPatterns } = require("./redact_secrets.cjs");
 const fileLimit = 512 * 1024;
 const preparationLimit = 1024 * 1024;
 const entryLimit = 256;
@@ -171,7 +172,51 @@ function readCommentMemory(dir, warn) {
   return { files, info: infos.join("\n") || info };
 }
 
-function readPatches(dir, warn) {
+// Runtime values the agent job substituted for activation-time deferred prompt
+// placeholders. Staged by the host from job outputs; contents are untrusted.
+const deferredDir = "deferred-prompt-values";
+const deferredName = /^GH_AW_DEFERRED_[0-9A-F]+$/;
+
+function readDeferredValues(dir, warn, budget) {
+  const base = path.join(dir, deferredDir);
+  const values = [];
+  let stat;
+  try {
+    stat = fs.lstatSync(base);
+  } catch (err) {
+    if (err.code === "ENOENT") return { values, notice: "" };
+    warn("deferred_prompt_values", `Unable to inspect deferred prompt values at ${base}: ${err.message}`);
+    return { values, notice: uninspectable("The deferred prompt values directory", `${base} could not be inspected (${err.message})`) };
+  }
+  if (!stat.isDirectory()) {
+    warn("deferred_prompt_values", `Expected ${base} to be a directory, found ${describe(stat)}. Deferred prompt values were not read.`);
+    return { values, notice: uninspectable("The deferred prompt values directory", `${base} exists but is ${describe(stat)} rather than a directory, so it was refused`) };
+  }
+  const refused = [];
+  try {
+    for (const name of listEntries(base)) {
+      if (!deferredName.test(name)) {
+        refused.push(`${JSON.stringify(name)} (unexpected name)`);
+        continue;
+      }
+      const input = inspect(dir, path.join(deferredDir, name), { budget });
+      if (input.error) refused.push(`${JSON.stringify(name)} (${input.error})`);
+      else {
+        // Staged from job outputs, so the agent artifact redaction pass never saw them.
+        const { content, redactionCount } = redactBuiltInPatterns(input.content);
+        values.push({ placeholder: `__${name}__`, content, ...(redactionCount && { redactions: redactionCount }) });
+      }
+    }
+  } catch (err) {
+    warn("deferred_prompt_values", `Unable to read deferred prompt values at ${base}: ${err.message}`);
+    return { values, notice: uninspectable("The deferred prompt values directory", `${base} could not be read (${err.message})`) };
+  }
+  if (!refused.length) return { values, notice: "" };
+  warn("deferred_prompt_values", `Skipped ${refused.length} unreadable deferred prompt values: ${refused.join(", ")}.`);
+  return { values, notice: uninspectable("The following deferred prompt values", `they could not be safely read: ${refused.join(", ")}`) };
+}
+
+function readPatches(dir, warn, expandBundles) {
   const infos = [];
   const unreadable = [];
   let readable = false;
@@ -188,7 +233,7 @@ function readPatches(dir, warn) {
     const file = inspect(dir, name, { probe: true });
     if (!file.path || file.error) unreadable.push(`${JSON.stringify(path.join(dir, name))} (could not be read)`);
     else {
-      if (name.endsWith(".bundle")) {
+      if (expandBundles && name.endsWith(".bundle")) {
         if (++attempts > 4) {
           unreadable.push(`${JSON.stringify(name)} (four-bundle preparation limit)`);
           continue;
@@ -218,7 +263,7 @@ function readPatches(dir, warn) {
   return { files, readable, bundleDiffs, info: infos.join("\n") || "No patch or bundle file found" };
 }
 
-function loadArtifacts(dir) {
+function loadArtifacts(dir, { expandBundles = true } = {}) {
   if (!dir || !fs.statSync(dir).isDirectory()) throw new Error(`Expected artifacts directory: ${dir}`);
   dir = path.resolve(dir);
   const warnings = [];
@@ -245,8 +290,9 @@ function loadArtifacts(dir) {
     }
   }
   const activation = readActivation(dir);
-  const patches = readPatches(dir, warn);
+  const patches = readPatches(dir, warn, expandBundles);
   const memory = readCommentMemory(dir, warn);
+  const deferred = readDeferredValues(dir, warn, budget);
   return {
     inputs,
     outputSize: output.size,
@@ -255,6 +301,7 @@ function loadArtifacts(dir) {
     activation,
     patches,
     memory,
+    deferred,
     warnings,
     allPrimaryMissing: prompt.status !== "ok" && !validOutput && !patches.readable,
   };
