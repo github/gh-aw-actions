@@ -5,13 +5,56 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { execFileSync } = require("node:child_process");
+const { canonicalProviderName } = require("./provider_names.cjs");
 const { writeSecureOutput } = require("./convert_gateway_config_shared.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { INLINE_SKILL_MANIFEST, resolveWorkflowSkillPaths, writeWorkflowSkillArgs } = require("./pi_workflow_skills.cjs");
 const { openPiDurableSession } = require("./durable_native_session.cjs");
+const PI_MAX_EFFORT_MIN_VERSION = require("./model_routing_engines.json").engines.pi.effort_min_versions.max;
 
 const DEFAULT_AGENT_DIR = "/tmp/gh-aw/pi-agent-dir";
 const DEFAULT_SESSION_DIR = "/tmp/gh-aw/agent/pi-sessions";
+// Pi 1.6.0 CLI options and short aliases that unconditionally consume the next token
+// as a value (even if it is `--` or starts with `-`), matching dist/cli/args.js.
+const PI_VALUE_FLAGS = new Set([
+  "--provider",
+  "--model",
+  "--api-key",
+  "--system-prompt",
+  "--append-system-prompt",
+  "--name",
+  "-n",
+  "--session",
+  "--session-id",
+  "--fork",
+  "--session-dir",
+  "--models",
+  "--tools",
+  "-t",
+  "--exclude-tools",
+  "-xt",
+  "--thinking",
+  "--export",
+  "--extension",
+  "-e",
+  "--skill",
+  "--prompt-template",
+  "--theme",
+]);
+
+/**
+ * Find the end-of-options `--` separator while skipping values consumed by Pi's
+ * value-taking options (such as `--name --` or `-n --`).
+ * @param {string[]} args
+ * @returns {number}
+ */
+function findPiDoubleDash(args) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--") return i;
+    if (PI_VALUE_FLAGS.has(args[i]) && i + 1 < args.length) i++;
+  }
+  return -1;
+}
 
 /** @param {string} [command] @param {typeof execFileSync} [execute] @param {string} [minimumVersion] */
 function verifyPiVersion(command = process.env.GH_AW_PI_COMMAND || "pi", execute = execFileSync, minimumVersion = "1.0.0") {
@@ -26,14 +69,30 @@ function verifyPiVersion(command = process.env.GH_AW_PI_COMMAND || "pi", execute
   const minimum = minimumVersion.split(".").map(Number);
   const comparison = match ? [1, 2, 3].map((index, i) => Number(match[index]) - minimum[i]).find(value => value !== 0) || 0 : -1;
   if (!match || comparison < 0 || (comparison === 0 && match[4])) {
-    throw new Error(`Pi v${minimumVersion} or newer is required${minimumVersion === "1.3.0" ? " for effort=max" : ""}; installed version is ${version}`);
+    throw new Error(`Pi v${minimumVersion} or newer is required${minimumVersion === PI_MAX_EFFORT_MIN_VERSION ? " for effort=max" : ""}; installed version is ${version}`);
   }
   return executable;
 }
 
 /** @param {string|null|undefined} effort */
 function verifyPiThinkingEffort(effort) {
-  if (effort === "max") verifyPiVersion(undefined, undefined, "1.3.0");
+  if (effort === "max") verifyPiVersion(undefined, undefined, PI_MAX_EFFORT_MIN_VERSION);
+}
+
+/**
+ * Whether the installed Pi CLI supports `max` thinking effort (Pi v1.3.0+).
+ * Returns false only when an installed Pi binary explicitly reports < 1.3.0.
+ * @param {string} [command]
+ * @param {typeof execFileSync} [execute]
+ * @returns {boolean}
+ */
+function piSupportsMaxThinkingLevel(command = process.env.GH_AW_PI_COMMAND || "pi", execute = execFileSync) {
+  try {
+    verifyPiVersion(command, execute, PI_MAX_EFFORT_MIN_VERSION);
+    return true;
+  } catch (error) {
+    return !/for effort=max/.test(getErrorMessage(error));
+  }
 }
 
 /** @param {string} [command] */
@@ -116,7 +175,9 @@ async function loadPiSDK() {
 
 /** @param {string} provider @returns {string} */
 function nativePiProvider(provider) {
-  return { copilot: "github-copilot", github: "github-copilot", codex: "openai", gemini: "google" }[provider] || provider || "github-copilot";
+  const canonical = canonicalProviderName(provider);
+  if (!canonical) return "github-copilot";
+  return { copilot: "github-copilot", gemini: "google" }[canonical] || canonical;
 }
 
 /** @param {Record<string, any>} config */
@@ -139,18 +200,55 @@ function applyResolvedPiModel() {
   process.env.GH_AW_PI_MODEL = slash > 0 ? `${configured.slice(0, slash)}/${resolved}` : resolved;
 }
 
+/** @param {string} agentDir @returns {Record<string, any>} */
+function readPiSettings(agentDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8"));
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    return {};
+  }
+}
+
+/**
+ * @param {Record<string, any>} settings
+ * @param {Record<string, any> | undefined} configured
+ * @param {{mapped_effort: string | null} | null} routingSelection
+ * @param {{mapped_effort: string | null} | null} tierSelection
+ */
+function applyPiThinkingSelection(settings, configured, routingSelection, tierSelection) {
+  if (routingSelection) {
+    if (routingSelection.mapped_effort) settings.defaultThinkingLevel = routingSelection.mapped_effort;
+    else delete settings.defaultThinkingLevel;
+  } else if (tierSelection && !configured?.defaultThinkingLevel) {
+    if (tierSelection.mapped_effort) settings.defaultThinkingLevel = tierSelection.mapped_effort;
+    else delete settings.defaultThinkingLevel;
+  }
+}
+
+/**
+ * @param {{
+ *   resumedSDK: boolean,
+ *   routingSelection?: {mapped_effort: string | null} | null,
+ *   tierSelection?: {mapped_effort: string | null} | null,
+ *   configuredThinking?: string | null,
+ *   defaultThinking?: string | null,
+ * }} options
+ */
+function resolvePiMainThinkingLevel(options) {
+  const selected = options.resumedSDK ? (options.routingSelection?.mapped_effort ?? options.tierSelection?.mapped_effort) : undefined;
+  return selected ?? options.configuredThinking ?? options.defaultThinking ?? "medium";
+}
+
 function preparePiRuntime(config = parsePiConfig()) {
   const durableSession = openPiDurableSession();
   const agentDir = process.env.PI_CODING_AGENT_DIR || DEFAULT_AGENT_DIR;
-  const routingSelection = readPiModelRoutingSelection(agentDir);
+  const routed = process.env.GH_AW_MODEL_ROUTING === "1";
+  const persistedSelection = readPiModelRoutingSelection(agentDir, routed);
+  const routingSelection = routed ? persistedSelection : null;
   if (!routingSelection) applyResolvedPiModel();
   const settingsPath = path.join(agentDir, "settings.json");
-  let installedSettings = {};
-  try {
-    installedSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-  } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
-  }
+  const installedSettings = readPiSettings(agentDir);
   const settings = {
     ...installedSettings,
     defaultTools: [...new Set([...(Array.isArray(installedSettings.defaultTools) ? installedSettings.defaultTools : []), "+codemode", "+tool_search"])],
@@ -168,19 +266,18 @@ function preparePiRuntime(config = parsePiConfig()) {
     },
     defaultProjectTrust: "never",
   };
-  if (routingSelection) {
-    if (routingSelection.mapped_effort) settings.defaultThinkingLevel = routingSelection.mapped_effort;
-    else delete settings.defaultThinkingLevel;
-  }
+  applyPiThinkingSelection(settings, config.settings, routingSelection, persistedSelection);
   verifyPiThinkingEffort(settings.defaultThinkingLevel);
   for (const rawArgs of [process.env.GH_AW_PI_ARGS, process.env.GH_AW_PI_SUBAGENT_ARGS]) {
     if (!rawArgs) continue;
     const args = JSON.parse(rawArgs);
     if (Array.isArray(args)) {
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--") break;
-        if (args[i] === "--thinking") verifyPiThinkingEffort(args[++i]);
+      const limit = findPiDoubleDash(args);
+      const end = limit >= 0 ? limit : args.length;
+      for (let i = 0; i < end; i++) {
+        if (args[i] === "--thinking" && i + 1 < end) verifyPiThinkingEffort(args[++i]);
         else if (args[i] === "--thinking=max") verifyPiThinkingEffort("max");
+        else if (PI_VALUE_FLAGS.has(args[i]) && i + 1 < end) i++;
       }
     }
   }
@@ -203,7 +300,7 @@ function preparePiRuntime(config = parsePiConfig()) {
   // Bare mode disables skill discovery; explicitly load only the inline skills activation staged.
   const skillPaths = process.env.GH_AW_PI_BARE === "true" ? resolveWorkflowSkillPaths(agentDir) : [];
   writeWorkflowSkillArgs(agentDir, skillPaths);
-  return { agentDir, settings, config, routingSelection, skillPaths, durableSession };
+  return { agentDir, settings, config, routingSelection, tierSelection: routed ? null : persistedSelection, skillPaths, durableSession };
 }
 
 /** @param {string} agentDir */
@@ -215,20 +312,24 @@ function stagePiArtifacts(agentDir) {
 }
 
 /**
+ * Read the AWF model selection written by pi_models_json.cjs (`model-routing-selection.json`).
+ * Mandatory and fail-closed when routed (`required === true`); optional for non-routed tier runs.
  * @param {string} agentDir
+ * @param {boolean} [required]
  * @returns {{wire_model: string, mapped_effort: string|null}|null}
  */
-function readPiModelRoutingSelection(agentDir) {
-  if (process.env.GH_AW_MODEL_ROUTING !== "1") return null;
+function readPiModelRoutingSelection(agentDir, required = process.env.GH_AW_MODEL_ROUTING === "1") {
   const selectionPath = path.join(agentDir, "model-routing-selection.json");
   let selection;
   try {
     selection = JSON.parse(fs.readFileSync(selectionPath, "utf8"));
   } catch (error) {
+    if (!required) return null;
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`AWF model routing selection is unavailable to Pi: ${message}`);
   }
   if (typeof selection?.wire_model !== "string" || !selection.wire_model) {
+    if (!required) return null;
     throw new Error("AWF model routing selection has no wire model; refusing to start Pi");
   }
   return { wire_model: selection.wire_model, mapped_effort: typeof selection.mapped_effort === "string" ? selection.mapped_effort : null };
@@ -263,7 +364,7 @@ async function main() {
     const sdk = await loadPiSDK();
     const provider = process.env.GH_AW_PI_NATIVE_PROVIDER || nativePiProvider("copilot");
     const { preparePiSubagents } = require("./pi_subagent_config.cjs");
-    preparePiSubagents({
+    await preparePiSubagents({
       agentDir,
       sdk,
       provider,
@@ -291,10 +392,16 @@ module.exports = {
   resolvePiPackageFile,
   nativePiProvider,
   preparePiRuntime,
+  readPiSettings,
+  applyPiThinkingSelection,
+  resolvePiMainThinkingLevel,
   stagePiArtifacts,
   readPiModelRoutingSelection,
   verifyPiVersion,
   verifyPiThinkingEffort,
+  piSupportsMaxThinkingLevel,
+  PI_VALUE_FLAGS,
+  findPiDoubleDash,
   DEFAULT_AGENT_DIR,
   DEFAULT_SESSION_DIR,
 };
