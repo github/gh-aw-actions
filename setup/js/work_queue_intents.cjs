@@ -10,13 +10,13 @@ const { policyAllowsWorker, poolEnv } = require("./work_queue_policy.cjs");
 const { nodeId } = require("./work_queue_graph.cjs");
 const { OPERATIONS_PER_COMMIT } = require("./work_queue_limits.cjs");
 
-const INTENT_VERSION = 4;
+const INTENT_VERSION = 5;
 const MAX_INTENT_BYTES = 4 * 1024 * 1024;
 const MAX_INTENTS = 256;
 const INTENT_KINDS = ["submit", "dispatch_next"];
 const FINISH_OUTCOMES = ["completed", "failed"];
 // Fields a staged Work node may carry; the trusted publisher fills the rest.
-const NODE_OPTIONAL = ["graph_id", "node_key", "work_id", "pool", "priority", "fairness_key", "worker_profile", "depends_on", "subject", "backing_issue", "replacement_of"];
+const NODE_OPTIONAL = ["graph_id", "node_key", "work_id", "pool", "priority", "fairness_key", "worker_profile", "depends_on", "subject", "tracker", "replacement_of"];
 
 /** @param {string} filename */
 function readIntentText(filename) {
@@ -104,45 +104,28 @@ function validateStagedNode(node) {
   return node;
 }
 
-/** Stage the deterministic submission and dispatch requests of a trusted plan. */
+/** Stage the deterministic submission of a trusted plan. */
 function stagePlanIntents(filename, plan) {
   if (plan?.version !== 1 || !Array.isArray(plan.nodes) || plan.nodes.length < 1 || plan.nodes.length > OPERATIONS_PER_COMMIT) throw new Error("work_queue_plan_invalid");
-  const dispatches = plan.dispatches ?? [plan.dispatch];
-  if (!Array.isArray(dispatches) || dispatches.length < 1 || dispatches.length > 4) throw new Error("work_queue_plan_invalid");
-  dispatches.forEach(normalizeDispatchParameters);
   for (const node of plan.nodes) {
     validateStagedNode(node);
   }
-  const nodePools = new Set(plan.nodes.map(node => identity(node.pool, "pool")));
-  if ([...nodePools].some(pool => !dispatches.some(dispatch => dispatch.pool === pool))) throw new Error("work_queue_plan_pool_mismatch");
-  const parameters = [{ kind: "submit", parameters: { nodes: plan.nodes } }, ...dispatches.map(dispatch => ({ kind: "dispatch_next", parameters: dispatch }))];
-  const id = digest(parameters);
-  const intents = parameters.map((intent, index) => ({
-    version: INTENT_VERSION,
-    intent_id: `plan:${id}:${intent.kind}${intent.kind === "dispatch_next" && index > 1 ? `:${index}` : ""}`,
-    ...intent,
-  }));
+  const parameters = [{ kind: "submit", parameters: { nodes: plan.nodes } }];
+  const intents = [{ version: INTENT_VERSION, intent_id: `plan:${digest(parameters)}:submit`, ...parameters[0] }];
   const previous = readStagedIntents(filename);
   if (previous.length > intents.length || previous.some((intent, index) => canonical(intent) !== canonical(intents[index]))) throw new Error("work_queue_plan_intents_conflict");
   for (const intent of intents) if (!previous.some(existing => existing.intent_id === intent.intent_id)) stageIntent(filename, intent);
   return intents;
 }
 
-/** A batch holding plan intents must be exactly one intact staged plan. */
+/** A batch holding plan intents must be exactly one intact staged plan submit. */
 function validatePreparedPlanIntentBatch(intents, errors) {
   const hasPlanIntent = intents.some(intent => intent.intent_id.startsWith("plan:")) || errors.some(error => error.intent_id?.startsWith("plan:"));
   if (!hasPlanIntent) return null;
-  if (errors.length || intents.length < 2 || intents.length > 5) return "work_queue_plan_intent_batch_invalid";
-  const [submit, ...dispatches] = intents;
-  if (submit.kind !== "submit" || dispatches.some(intent => intent.kind !== "dispatch_next")) return "work_queue_plan_intent_batch_invalid";
-  const nodes = submit.parameters?.nodes;
-  if (!Array.isArray(nodes) || nodes.length === 0 || dispatches.some(intent => !intent.parameters || typeof intent.parameters.pool !== "string")) return "work_queue_plan_intent_batch_invalid";
-  const nodePools = new Set(nodes.map(node => node?.pool));
-  if ([...nodePools].some(pool => !dispatches.some(intent => intent.parameters.pool === pool))) return "work_queue_plan_intent_batch_invalid";
-  const parameters = [submit, ...dispatches].map(({ kind, parameters }) => ({ kind, parameters }));
-  const batchId = digest(parameters);
-  if (submit.intent_id !== `plan:${batchId}:submit`) return "work_queue_plan_intent_batch_invalid";
-  if (dispatches.some((dispatch, index) => dispatch.intent_id !== `plan:${batchId}:dispatch_next${index === 0 ? "" : `:${index + 1}`}`)) return "work_queue_plan_intent_batch_invalid";
+  if (errors.length || intents.length !== 1) return "work_queue_plan_intent_batch_invalid";
+  const [submit] = intents;
+  if (submit.kind !== "submit" || !Array.isArray(submit.parameters?.nodes) || submit.parameters.nodes.length === 0) return "work_queue_plan_intent_batch_invalid";
+  if (submit.intent_id !== `plan:${digest([{ kind: "submit", parameters: submit.parameters }])}:submit`) return "work_queue_plan_intent_batch_invalid";
   return null;
 }
 
@@ -159,7 +142,7 @@ function normalizeDispatchParameters(parameters) {
 }
 
 /**
- * Build v4 Work operations from a staged submission. Defaults: graph_id = payload
+ * Build v5 Work operations from a staged submission. Defaults: graph_id = payload
  * digest, node_key "root", pool "default", priority 3, fairness_key "", profile =
  * the first approved worker. Replay validates the result structurally.
  * @param {{nodes: Array<Record<string, any>>}} parameters
@@ -191,14 +174,14 @@ function normalizeSubmitParameters(parameters, policy) {
       payload: node.payload,
       depends_on: node.depends_on ?? [],
       ...(node.subject === undefined ? {} : { subject: node.subject }),
-      ...(node.backing_issue === undefined ? {} : { backing_issue: node.backing_issue }),
+      ...(node.tracker === undefined ? {} : { tracker: node.tracker }),
       ...(node.replacement_of === undefined ? {} : { replacement_of: node.replacement_of }),
     };
   });
 }
 
 /**
- * Finish intents: `{"version":4,"claim_handle":"h1","outcome":"completed"|"failed"}`.
+ * Finish intents: `{"version":5,"claim_handle":"h1","outcome":"completed"|"failed"}`.
  * @param {string} filename
  * @returns {Map<string, "completed" | "failed">}
  */

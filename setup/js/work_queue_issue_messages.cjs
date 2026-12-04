@@ -1,11 +1,21 @@
 // @ts-check
 "use strict";
 
+const { createHash } = require("node:crypto");
 const { sanitizeContent } = require("./sanitize_content.cjs");
 const { buildFooterBlocks, getAgenticWorkflowMetadata } = require("./messages_footer.cjs");
 const { stripExecutionProvenance } = require("./execution_provenance.cjs");
+const { digest } = require("./work_queue_codec.cjs");
+const { renderPool } = require("./work_queue_render.cjs");
 
 const ISSUE_MARKER = /<!-- gh-aw-work-queue-issue:([^\s>]+) -->/;
+const BOARD_MARKER = /<!-- gh-aw-work-queue-board:([^\s>]+) -->/;
+const RENDER_MARKER = /<!-- gh-aw-work-queue-render:([0-9a-f]{16}) -->/;
+// Label of the per-pool board Issue, beside the configured projection label.
+const BOARD_LABEL = "wq-board";
+// Bump a layout when the rendered card or board changes, so every Issue is rewritten once.
+const CARD_LAYOUT = 1;
+const BOARD_LAYOUT = 1;
 
 /** Single-line, sanitized, backtick-free inline text. @param {unknown} value */
 function inline(value) {
@@ -21,6 +31,16 @@ function markedWorkId(body) {
   return typeof body === "string" ? body.match(ISSUE_MARKER)?.[1] : undefined;
 }
 
+/** Pool recorded in a board Issue body, or undefined. @param {unknown} body */
+function markedBoardPool(body) {
+  return typeof body === "string" ? body.match(BOARD_MARKER)?.[1] : undefined;
+}
+
+/** Render digest recorded in a card or board body, or undefined. @param {unknown} body */
+function renderedDigest(body) {
+  return typeof body === "string" ? body.match(RENDER_MARKER)?.[1] : undefined;
+}
+
 /** Idempotence marker of a projection comment. @param {string} workId @param {string} state */
 function commentMarker(workId, state) {
   return `<!-- gh-aw-work-queue:${workId}:${state} -->`;
@@ -32,9 +52,14 @@ function subjectLabel(subject) {
   return `${subject.repository}#${subject.number}`;
 }
 
-/** @param {any} work @param {{title_prefix: string}} config */
+/** Task Issue title: `<prefix> <pool> <work_id[0:8]>`. @param {any} work @param {{title_prefix: string}} config */
 function issueTitle(work, config) {
-  return `${config.title_prefix} ${inline(subjectLabel(work.subject) ?? work.node_key)}`.slice(0, 256);
+  return `${config.title_prefix} ${inline(work.pool)} ${work.work_id.slice(0, 8)}`.slice(0, 256);
+}
+
+/** Board Issue title of one pool. @param {string} pool @param {{title_prefix: string}} config */
+function boardTitle(pool, config) {
+  return `${config.title_prefix} ${inline(pool)} board`;
 }
 
 /** @param {any} context @param {string} [runUrl] @returns {import("./report_ast.cjs").ReportBlock[]} */
@@ -73,29 +98,128 @@ function marker(name, value) {
   return { type: "xml_marker", name, value, compact: true, agentTainted: false };
 }
 
-/** @param {any} work @param {string} repository @returns {import("./report_ast.cjs").ReportBlock[]} */
-function issueBody(work, repository) {
+/**
+ * The projection inputs of one card besides its Work.
+ * @typedef {{repository: string, board?: number, ordinal: number, total: number, maxAttempts: number, ready: boolean, run?: {run_id: string, run_attempt: number}, creator?: any}} CardView
+ */
+
+/**
+ * Digest of everything a card shows; the rendered Markdown also carries the run-specific
+ * footer, so the projector compares this model digest rather than the body text.
+ * @param {any} work @param {CardView} view @param {string} title
+ */
+function cardDigest(work, view, title) {
+  return digest({
+    layout: CARD_LAYOUT,
+    title,
+    state: work.state,
+    attempts: work.attempts,
+    max_attempts: view.maxAttempts,
+    reason: work.cancellation_reason ?? null,
+    ordinal: view.ordinal,
+    total: view.total,
+    board: view.board ?? null,
+    ready: view.ready,
+    run: view.run ?? null,
+    steering: (work.steering ?? []).map(entry => entry.message),
+  }).slice(0, 16);
+}
+
+/** @param {string} repository @param {{run_id: string, run_attempt?: number}} run @param {string} text @returns {import("./report_ast.cjs").ReportInline} */
+function runLink(repository, run, text) {
+  const url = `https://github.com/${repository}/actions/runs/${run.run_id}${run.run_attempt ? `/attempts/${run.run_attempt}` : ""}`;
+  return { type: "link", url, children: [literal(text)], agentTainted: false };
+}
+
+/** @param {string} repository */
+function ledgerLink(repository) {
+  return paragraph({ type: "link", url: `https://github.com/${repository}/blob/work-queue/work-queue.jsonl`, children: [literal("View the work queue ledger")], agentTainted: false });
+}
+
+/** @param {string} word @returns {import("./report_ast.cjs").ReportInline} */
+function strong(word) {
+  return { type: "strong", children: [literal(word)], agentTainted: false };
+}
+
+/** @param {any} work @param {CardView} view */
+function statusParagraph(work, view) {
+  switch (work.state) {
+    case "available":
+      return paragraph(strong("Pending"), ...(view.ready ? [] : [literal(" (waiting on dependencies)")]));
+    case "claimed":
+      return paragraph(strong("Running"), literal(` (attempt ${work.attempts + 1} of ${view.maxAttempts})`));
+    case "completed":
+      return paragraph(strong("Completed"));
+    default:
+      return paragraph(strong("Cancelled"), literal(" ("), ledgerValue(work.cancellation_reason ?? "unknown"), literal(")"));
+  }
+}
+
+/** The 0-or-1 Subject list item of a Work. @param {any} work @returns {import("./report_ast.cjs").ReportBlock[][]} */
+function subjectItems(work) {
+  if (!work.subject) return [];
+  const repository = inline(work.subject.repository);
+  const number = String(work.subject.number);
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) && /^[1-9]\d*$/.test(number)) {
+    return [[paragraph(literal("Subject: "), ledgerValue(repository, "text"), { type: "issue_reference", number, agentTainted: true })]];
+  }
+  return [[paragraph(literal("Subject: "), ledgerValue(subjectLabel(work.subject) ?? ""))]];
+}
+
+/** Task card body. @param {any} work @param {CardView} view @param {{title_prefix: string}} config @returns {import("./report_ast.cjs").ReportBlock[]} */
+function issueBody(work, view, config) {
+  const { repository } = view;
+  const task = [literal(`Task ${view.ordinal} of ${view.total} in pool `), ledgerValue(work.pool)];
+  if (view.board !== undefined) task.push(literal(" · board "), { type: "issue_reference", number: String(view.board), agentTainted: false });
   const items = [
-    [paragraph(literal("Pool: "), ledgerValue(work.pool))],
+    [paragraph(...task)],
     [paragraph(literal("Graph: "), ledgerValue(work.graph_id))],
     [paragraph(literal("Node: "), ledgerValue(work.node_key))],
     [paragraph(literal("Work: "), ledgerValue(work.work_id))],
+    [paragraph(literal(`Priority: ${work.priority} · worker `), ledgerValue(work.worker_profile))],
   ];
-  if (work.subject) {
-    const repository = inline(work.subject.repository);
-    const number = String(work.subject.number);
-    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) && /^[1-9]\d*$/.test(number)) {
-      items.push([paragraph(literal("Subject: "), ledgerValue(repository, "text"), { type: "issue_reference", number, agentTainted: true })]);
-    } else {
-      items.push([paragraph(literal("Subject: "), ledgerValue(subjectLabel(work.subject) ?? ""))]);
-    }
+  items.push(...subjectItems(work));
+  const creator = view.creator;
+  if (creator) {
+    const submitted = [literal("Submitted by: "), ledgerValue(creator.workflow ?? creator.role)];
+    if (creator.run_id) submitted.push(literal(" · "), runLink(repository, creator, `run ${creator.run_id}`));
+    items.push([paragraph(...submitted)]);
+  }
+  if (view.run) items.push([paragraph(literal("Current run: "), runLink(repository, view.run, `run ${view.run.run_id}`))]);
+  /** @type {import("./report_ast.cjs").ReportBlock[]} */
+  const blocks = [statusParagraph(work, view), { type: "list", ordered: false, items, agentTainted: false }];
+  if (work.steering?.length) {
+    blocks.push(
+      { type: "heading", level: 3, children: [literal("Steering")], agentTainted: false },
+      { type: "list", ordered: false, items: work.steering.map(entry => [paragraph(ledgerValue(`steer: ${entry.message}`, "text"))]), agentTainted: false }
+    );
   }
   return [
-    paragraph(literal("This Issue tracks work queue Work.")),
-    { type: "list", ordered: false, items, agentTainted: false },
-    paragraph({ type: "link", url: `https://github.com/${repository}/blob/work-queue/work-queue.jsonl`, children: [literal("View the work queue ledger")], agentTainted: false }),
+    ...blocks,
+    paragraph(literal("Comment on this Issue to steer the task (write access required; applies from the next attempt). Close it to remove the task from the queue.")),
+    ledgerLink(repository),
     marker("gh-aw-work-queue-issue", work.work_id),
+    marker("gh-aw-work-queue-render", cardDigest(work, view, issueTitle(work, config))),
   ];
+}
+
+/**
+ * The board of one pool: the raw rendered view (Mermaid graph and kanban table), its
+ * digest, and the report tail (guidance, ledger link and markers).
+ * @param {any} state @param {string} pool @param {{title_prefix: string}} config @param {string} repository
+ */
+function boardContent(state, pool, config, repository) {
+  const title = boardTitle(pool, config);
+  const view = renderPool(state, pool);
+  const hash = createHash("sha256").update(`${BOARD_LAYOUT}\n${title}\n${view}`).digest("hex").slice(0, 16);
+  /** @type {import("./report_ast.cjs").ReportBlock[]} */
+  const tail = [
+    paragraph(literal("Each task links to its Issue: comment there to steer it, close it to remove it from the queue. Completed tasks stay listed until the next ledger checkpoint.")),
+    ledgerLink(repository),
+    marker("gh-aw-work-queue-board", pool),
+    marker("gh-aw-work-queue-render", hash),
+  ];
+  return { title, view, digest: hash, tail };
 }
 
 /** @param {any} work @param {any} claim @param {any} dispatch @param {string} repository */
@@ -113,10 +237,44 @@ function claimComment(work, claim, dispatch, repository) {
   ];
 }
 
+/** Inline label of a Work: its subject reference, or its node key. @param {any} work */
+function workLabel(work) {
+  return inline(subjectLabel(work.subject) ?? work.node_key);
+}
+
+/** Title of a Work's project card. @param {any} work */
+function projectCardTitle(work) {
+  return workLabel(work).slice(0, 256);
+}
+
+/** @param {any} work */
+function outcome(work) {
+  return work.state === "completed" ? paragraph(literal("Work completed.")) : paragraph(literal("Work cancelled ("), ledgerValue(work.cancellation_reason), literal(")."));
+}
+
+/**
+ * Body of a Work's project card; `run` is the worker run `{run_id, run_attempt?}` of its Claim.
+ * @param {any} work @param {string} repository @param {{run?: {run_id: string, run_attempt?: number}}} [options]
+ * @returns {import("./report_ast.cjs").ReportBlock[]}
+ */
+function projectCardBody(work, repository, { run = undefined } = {}) {
+  const items = [
+    [paragraph(literal("Pool: "), ledgerValue(work.pool))],
+    [paragraph(literal("Graph: "), ledgerValue(work.graph_id))],
+    [paragraph(literal("Node: "), ledgerValue(work.node_key))],
+    [paragraph(literal("Work: "), ledgerValue(work.work_id))],
+    ...subjectItems(work),
+  ];
+  /** @type {import("./report_ast.cjs").ReportBlock[]} */
+  const blocks = [paragraph(literal("This card tracks work queue Work. Removing it while it is Pending cancels the Work.")), { type: "list", ordered: false, items, agentTainted: false }];
+  if (run) blocks.push(paragraph(literal("Worker: "), runLink(repository, run, `run ${run.run_id}`)));
+  if (work.state === "completed" || work.state === "cancelled") blocks.push(outcome(work));
+  return [...blocks, ledgerLink(repository), marker("gh-aw-work-queue-card", work.work_id)];
+}
+
 /** @param {any} work */
 function terminalComment(work) {
-  const outcome = work.state === "completed" ? paragraph(literal("Work completed.")) : paragraph(literal("Work cancelled ("), ledgerValue(work.cancellation_reason), literal(")."));
-  return [outcome, marker("gh-aw-work-queue", `${work.work_id}:${work.state}`)];
+  return [outcome(work), marker("gh-aw-work-queue", `${work.work_id}:${work.state}`)];
 }
 
 /** @param {string} workId */
@@ -124,4 +282,21 @@ function orphanComment(workId) {
   return [paragraph(literal("This Issue tracks Work that is no longer in the work queue ledger; closing it.")), marker("gh-aw-work-queue", `${workId}:orphaned`)];
 }
 
-module.exports = { claimComment, commentMarker, issueBody, issueTitle, markedWorkId, orphanComment, terminalComment, workQueueFooter };
+module.exports = {
+  BOARD_LABEL,
+  boardContent,
+  boardTitle,
+  cardDigest,
+  claimComment,
+  commentMarker,
+  issueBody,
+  issueTitle,
+  markedBoardPool,
+  markedWorkId,
+  orphanComment,
+  projectCardBody,
+  projectCardTitle,
+  renderedDigest,
+  terminalComment,
+  workQueueFooter,
+};

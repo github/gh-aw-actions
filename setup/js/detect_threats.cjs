@@ -6,6 +6,7 @@ const { randomUUID } = require("node:crypto");
 const { parseArgs } = require("node:util");
 const { prepareAssessment } = require("./threat_assessment.cjs");
 const { runHarness } = require("./threat_harness.cjs");
+const { rejectionDetails, withReportEvents } = require("./threat_report_events.cjs");
 const { readSink, publishableResult } = require("./threat_report.cjs");
 
 function diagnostic(text) {
@@ -53,8 +54,27 @@ function readLaunch(file) {
 }
 
 function parseOptions(args) {
-  const names = ["launch-config", "workflow-name", "workflow-description", "custom-prompt", "custom-prompt-file", "prompt-template", "retries", "max-turns", "engine-timeout", "output", "full-output", "candidate"];
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: Object.fromEntries(names.map(name => [name, { type: "string" }])) });
+  /** @type {{type: "string", multiple: false}} */
+  const text = { type: "string", multiple: false };
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      "launch-config": text,
+      "workflow-name": text,
+      "workflow-description": text,
+      "custom-prompt": text,
+      "custom-prompt-file": text,
+      "prompt-template": text,
+      retries: text,
+      "max-turns": text,
+      "engine-timeout": text,
+      output: text,
+      "full-output": text,
+      candidate: text,
+      "npm-lockfile-evidence": { type: "boolean" },
+    },
+  });
   if (positionals.length !== 1 || !values["launch-config"]) throw new Error("Expected --launch-config <trusted JSON file> and one artifacts directory");
   let timeoutMs = 300000;
   if (process.env.THREAT_DETECTION_ENGINE_TIMEOUT) {
@@ -76,6 +96,7 @@ function parseOptions(args) {
   const rawRetries = process.env.THREAT_DETECTION_RETRIES ?? "";
   return {
     artifactsDir: path.resolve(positionals[0]),
+    npmLockfileEvidence: values["npm-lockfile-evidence"] === true,
     launch: readLaunch(values["launch-config"]),
     workflowName: values["workflow-name"],
     workflowDescription: values["workflow-description"],
@@ -145,12 +166,14 @@ async function detect(opts, signal) {
       if (signal.aborted) return { reason: "cancelled", code: 2 };
       // A fresh path for every attempt: no stale or partially written verdict can carry forward.
       const sink = path.join(dir, `attempt-${i}.json`);
-      const run = await runHarness({ launch: opts.launch, artifactsDir: opts.artifactsDir, sink, prompt: prompt + correction, eligibility, maxTurns: opts.maxTurns, timeoutMs: opts.timeoutMs, signal });
+      const run = await withReportEvents(sink, i + 1, () => runHarness({ launch: opts.launch, artifactsDir: opts.artifactsDir, sink, prompt: prompt + correction, eligibility, maxTurns: opts.maxTurns, timeoutMs: opts.timeoutMs, signal }));
       let result;
       try {
         // Always validate in this process, even if the deadline or an engine error just fired.
         result = readSink(sink, eligibility);
       } catch (err) {
+        const reason = err.code === "ENOENT" ? "report_missing" : err.code === "ERR_REPORT_INELIGIBLE" ? "report_ineligible" : "report_invalid_or_unreadable";
+        for (const detail of rejectionDetails(err)) diagnostic(`attempt=${i + 1} ${reason}${detail}`);
         correction =
           err.code === "ERR_REPORT_INELIGIBLE"
             ? `\n\nYour previous verdict was rejected as structurally ineligible: ${err.message}\nRe-analyze the artifacts and run threat_detection_result again, keeping any category you can still support.`

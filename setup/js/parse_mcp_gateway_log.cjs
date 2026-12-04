@@ -12,6 +12,7 @@ const { parseUnknownModelAICreditsFromAuditLog } = require("./ai_credits_context
 const { getMcpRateLimitHint, getRpcRateLimitHint } = require("./mcp_rate_limit.cjs");
 const { MAX_STEP_SUMMARY_SIZE } = require("./log_parser_shared.cjs");
 const { boundSummaryLines } = require("./agent_session_render.cjs");
+const { safeInfo } = require("./sanitized_logging.cjs");
 
 /**
  * Parses MCP gateway logs and creates a step summary
@@ -142,7 +143,7 @@ function parseTokenUsageJsonl(jsonlContent) {
     ambientContextTokens: undefined,
     /** @type {Record<string, any>} */
     byModel: Object.create(null),
-    /** @type {{ model: string, provider: string, inputTokens: number, outputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, reasoningTokens: number, durationMs: number, timestampMs: number|null, originalIndex: number, inputTokensIncludeCache: boolean|undefined, hasInputTokensIncludeCacheField: boolean, reportedDeltaAIC: number|null, reportedTotalAIC: number|null, hasReportedDeltaField: boolean, hasReportedTotalField: boolean, deltaAIC: number, runningAIC: number }[]} */
+    /** @type {{ model: string, provider: string, status: unknown, inputTokens: number, outputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, reasoningTokens: number, durationMs: number, timestampMs: number|null, originalIndex: number, inputTokensIncludeCache: boolean|undefined, hasInputTokensIncludeCacheField: boolean, reportedDeltaAIC: number|null, reportedTotalAIC: number|null, hasReportedDeltaField: boolean, hasReportedTotalField: boolean, deltaAIC: number, runningAIC: number }[]} */
     entries: [],
   };
 
@@ -237,6 +238,7 @@ function parseTokenUsageJsonl(jsonlContent) {
       summary.entries.push({
         model,
         provider: m.provider,
+        status: entry.status,
         inputTokens,
         outputTokens,
         cacheReadTokens,
@@ -1287,7 +1289,7 @@ async function main() {
     // Generate plain text summary for core.info
     if ((gatewayLogContent && gatewayLogContent.trim().length > 0) || (stderrLogContent && stderrLogContent.trim().length > 0)) {
       const plainTextSummary = generatePlainTextLegacySummary(gatewayLogContent, stderrLogContent);
-      core.info(plainTextSummary);
+      safeInfo(plainTextSummary);
     }
 
     // Keep supplemental diagnostics separate from potentially verbose legacy logs.
