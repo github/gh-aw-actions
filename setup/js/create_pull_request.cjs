@@ -1380,6 +1380,7 @@ async function main(config = {}) {
             fallback_used: true,
             issue_number: issue.number,
             issue_url: issue.html_url,
+            repo: `${issueRepoParts.owner}/${issueRepoParts.repo}`,
           };
         } catch (issueError) {
           const combinedError = `Pull request limit exceeded and failed to create fallback issue. Limit error: ${errorMessage}. Issue error: ${getErrorMessage(issueError)}`;
@@ -1917,6 +1918,7 @@ async function main(config = {}) {
       // to branches with exactly one new commit (security: prevents use of CI trigger
       // token on multi-commit branches where workflow files may have been modified).
       let newCommitCount = 0;
+      let pushedCommitSha;
       if (hasBundleFile) {
         trace("bund");
         // Bundle transport: fetch commits directly from the bundle file.
@@ -1953,7 +1955,7 @@ async function main(config = {}) {
             });
 
             transport.assertUnchanged();
-            await pushSignedCommits({
+            return pushSignedCommits({
               assertTransportUnchanged: transport.assertUnchanged,
               githubClient: pushGithubClient,
               owner: pushRepoParts.owner,
@@ -1971,7 +1973,7 @@ async function main(config = {}) {
             });
           };
           try {
-            await withTransientPushRetry(runBundlePush);
+            pushedCommitSha = await withTransientPushRetry(runBundlePush);
             core.info("Changes pushed to branch (from bundle)");
 
             // Count new commits on PR branch relative to base
@@ -2016,7 +2018,7 @@ async function main(config = {}) {
                     validationConfig: config,
                   });
                 };
-                await runRetryPush();
+                pushedCommitSha = await runRetryPush();
                 core.info("Changes pushed to branch after bundle rewrite retry");
 
                 try {
@@ -2096,6 +2098,7 @@ async function main(config = {}) {
                     fallback_used: true,
                     issue_number: issue.number,
                     issue_url: issue.html_url,
+                    repo: `${issueRepoParts.owner}/${issueRepoParts.repo}`,
                   };
                 } catch (issueError) {
                   const error = `Failed to push changes and failed to create fallback issue. Push error: ${getErrorMessage(pushError)}. Issue error: ${getErrorMessage(issueError)}`;
@@ -2360,7 +2363,7 @@ async function main(config = {}) {
               });
 
               transport.assertUnchanged();
-              await pushSignedCommits({
+              return pushSignedCommits({
                 assertTransportUnchanged: transport.assertUnchanged,
                 githubClient: pushGithubClient,
                 owner: pushRepoParts.owner,
@@ -2378,7 +2381,7 @@ async function main(config = {}) {
               });
             };
             try {
-              await withTransientPushRetry(runPatchPush);
+              pushedCommitSha = await withTransientPushRetry(runPatchPush);
               core.info("Changes pushed to branch");
 
               // Count new commits on PR branch relative to base, used to restrict
@@ -2495,7 +2498,7 @@ async function main(config = {}) {
                     issue_number: issue.number,
                     issue_url: issue.html_url,
                     branch_name: branchName,
-                    repo: itemRepo,
+                    repo: `${issueRepoParts.owner}/${issueRepoParts.repo}`,
                     head_repo: pushRepo,
                   };
                 } catch (issueError) {
@@ -2537,7 +2540,7 @@ async function main(config = {}) {
                 });
 
                 transport.assertUnchanged();
-                await pushSignedCommits({
+                return pushSignedCommits({
                   assertTransportUnchanged: transport.assertUnchanged,
                   githubClient: pushGithubClient,
                   owner: pushRepoParts.owner,
@@ -2554,7 +2557,7 @@ async function main(config = {}) {
                   validationConfig: config,
                 });
               };
-              await runEmptyPush();
+              pushedCommitSha = await runEmptyPush();
               core.info("Empty branch pushed successfully");
 
               // Count new commits (will be 1 from the Initialize commit)
@@ -2693,17 +2696,21 @@ async function main(config = {}) {
             trace("reus");
             issueRepoParts = existingIssueMatch.issueRepoParts;
             const existingIssueBody = appendReportExecutionProvenance(protectedFallbackFrame(withProposalMetadata(fallbackBody)), process.env.GH_AW_WORKFLOW_NAME || "Workflow", "");
-            const existingIssueLabels = Array.isArray(existingIssue.labels) ? existingIssue.labels.map(label => (typeof label === "string" ? label : label?.name)).filter(label => typeof label === "string") : [];
             const response = await withRetry(
               async () => {
                 transport.assertUnchanged();
+                await githubClient.rest.issues.addLabels({
+                  owner: issueRepoParts.owner,
+                  repo: issueRepoParts.repo,
+                  issue_number: existingIssue.number,
+                  labels: issueLabels,
+                });
                 const result = await githubClient.rest.issues.update({
                   owner: issueRepoParts.owner,
                   repo: issueRepoParts.repo,
                   issue_number: existingIssue.number,
                   title,
                   body: renderSizedReport(existingIssueBody).body,
-                  labels: mergeFallbackIssueLabels([...existingIssueLabels, ...issueLabels]),
                   state: "open",
                 });
                 transport.assertUnchanged();
@@ -2758,7 +2765,7 @@ async function main(config = {}) {
             issue_number: issue.number,
             issue_url: issue.html_url,
             branch_name: branchName,
-            repo: itemRepo,
+            repo: `${issueRepoParts.owner}/${issueRepoParts.repo}`,
             head_repo: pushRepo,
           };
         } catch (issueError) {
@@ -3016,6 +3023,16 @@ async function main(config = {}) {
           core.info("Extra empty commit pushed - CI checks should start shortly");
         }
 
+        const commitSha = typeof pushedCommitSha === "string" ? pushedCommitSha : "";
+        let headSha = "";
+        if (ciTriggerResult.success && !ciTriggerResult.skipped) {
+          headSha = typeof ciTriggerResult.commit_sha === "string" ? ciTriggerResult.commit_sha : "";
+        } else if (ciTriggerResult.success && pullRequest.head?.sha === commitSha) {
+          // The PR response alone does not establish that this run published the head.
+          headSha = commitSha;
+        }
+        const revisionStatus = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(headSha) ? "confirmed" : "unavailable";
+
         // Return success with PR details
         trace("capt");
         return {
@@ -3029,6 +3046,9 @@ async function main(config = {}) {
           temporaryId: temporaryId,
           repo: itemRepo,
           head_repo: pushRepo,
+          ...(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitSha) ? { commit_sha: commitSha } : {}),
+          ...(revisionStatus === "confirmed" ? { head_sha: headSha } : {}),
+          revision_status: revisionStatus,
         };
       } catch (prError) {
         trace("pber");
@@ -3085,7 +3105,7 @@ async function main(config = {}) {
               issue_number: issue.number,
               issue_url: issue.html_url,
               branch_name: branchName,
-              repo: itemRepo,
+              repo: `${issueRepoParts.owner}/${issueRepoParts.repo}`,
               head_repo: pushRepo,
             };
           } catch (issueError) {
@@ -3180,7 +3200,7 @@ async function main(config = {}) {
             issue_number: issue.number,
             issue_url: issue.html_url,
             branch_name: branchName,
-            repo: itemRepo,
+            repo: `${issueRepoParts.owner}/${issueRepoParts.repo}`,
             head_repo: pushRepo,
           };
         } catch (issueError) {

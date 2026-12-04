@@ -1,11 +1,12 @@
 // @ts-check
 "use strict";
 
-const { buildIssueReport, createReportIssue } = require("./issue_report.cjs");
+const { buildIssueReport, createReportIssue, renderIssueParameters } = require("./issue_report.cjs");
 const { renderSizedReport } = require("./report_size.cjs");
 const { MAX_COMMENT_LENGTH } = require("./comment_limit_helpers.cjs");
 const { expectedGitHubHost } = require("./work_queue_host.cjs");
 const { appendReportExecutionProvenance } = require("./execution_provenance.cjs");
+const { PLANNING_STATUS_HEADERS, listPlanningStatuses } = require("./planning_status.cjs");
 
 // Comment-marker idempotence only inspects the most recent comments of an Issue.
 const RECENT_COMMENTS = 30;
@@ -48,6 +49,35 @@ async function createIssue(githubClient, repo, { title, body, label, workflowNam
   return data;
 }
 
+/**
+ * Rewrite a projector-authored Issue (title and report body, optionally its state).
+ * @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number
+ * @param {{title: string, body: import("./report_ast.cjs").ReportBlock[], state?: "open" | "closed", stateReason?: "completed" | "not_planned", workflowName: string}} issue
+ */
+async function updateIssue(githubClient, repo, number, { title, body, state, stateReason, workflowName }) {
+  const report = appendReportExecutionProvenance(buildIssueReport(title, body, { agentTainted: false }), workflowName, "");
+  const rendered = renderIssueParameters({ ...repo, title }, report);
+  const { data } = await githubClient.rest.issues.update({ ...repo, issue_number: number, title: rendered.title, body: rendered.body, ...(state ? { state } : {}), ...(stateReason ? { state_reason: stateReason } : {}) });
+  return data;
+}
+
+/**
+ * Create (number undefined) or rewrite a pool's board Issue. The rendered view (Mermaid graph
+ * and kanban table, exactly as `gh aw work-queue graph` prints it) is imported into the report
+ * AST like any Issue Markdown; it round-trips unchanged because it is ASCII labels, hex
+ * identities, integers and closed enums by construction.
+ * @param {any} githubClient @param {{owner: string, repo: string}} repo
+ * @param {{number?: number, title: string, view: string, tail: import("./report_ast.cjs").ReportBlock[], labels: string[], workflowName: string}} board
+ */
+async function writeBoard(githubClient, repo, { number, title, view, tail, labels, workflowName }) {
+  const imported = buildIssueReport(title, view, { agentTainted: false });
+  const report = appendReportExecutionProvenance({ ...imported, children: [...imported.children, ...tail] }, workflowName, "");
+  if (number === undefined) return (await createReportIssue(githubClient, { ...repo, title, labels }, report)).data;
+  const rendered = renderIssueParameters({ ...repo, title }, report);
+  const { data } = await githubClient.rest.issues.update({ ...repo, issue_number: number, title: rendered.title, body: rendered.body });
+  return data;
+}
+
 /** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number @param {import("./report_ast.cjs").ReportBlock[]} children @param {string} workflowName */
 async function addComment(githubClient, repo, number, children, workflowName) {
   const report = appendReportExecutionProvenance({ type: "report", title: "Work queue status", children }, workflowName, "");
@@ -56,9 +86,28 @@ async function addComment(githubClient, repo, number, children, workflowName) {
   return data;
 }
 
-/** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number */
-async function closeIssue(githubClient, repo, number) {
-  await githubClient.rest.issues.update({ ...repo, issue_number: number, state: "closed" });
+/** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number @param {"completed" | "not_planned"} [reason] */
+async function closeIssue(githubClient, repo, number, reason = undefined) {
+  await githubClient.rest.issues.update({ ...repo, issue_number: number, state: "closed", ...(reason ? { state_reason: reason } : {}) });
+}
+
+/**
+ * Status name per category (the first in display order) of a repository with issue statuses.
+ * @param {any} githubClient @param {{owner: string, repo: string}} repo
+ * @returns {Promise<Map<string, string>>}
+ */
+async function statusNames(githubClient, repo) {
+  const names = new Map();
+  for (const status of await listPlanningStatuses(githubClient, repo.owner, repo.repo)) {
+    if (typeof status?.name === "string" && typeof status.category === "string" && !names.has(status.category)) names.set(status.category, status.name);
+  }
+  return names;
+}
+
+/** Set the native status of an Issue by name. @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number @param {string} name */
+async function setIssueStatus(githubClient, repo, number, name) {
+  const { data } = await githubClient.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { ...repo, issue_number: number, headers: PLANNING_STATUS_HEADERS, status: name });
+  return data;
 }
 
 /** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number */
@@ -96,4 +145,4 @@ async function listLabelledOpenIssues(githubClient, repo, label) {
   return issues;
 }
 
-module.exports = { RECENT_COMMENTS, addComment, closeIssue, createIssue, getIssue, issueResource, listLabelledOpenIssues, recentComments, repositoryId, writerId };
+module.exports = { RECENT_COMMENTS, addComment, closeIssue, createIssue, getIssue, issueResource, listLabelledOpenIssues, recentComments, repositoryId, setIssueStatus, statusNames, updateIssue, writeBoard, writerId };

@@ -281,6 +281,23 @@ function createMarkdownDestinationBounder(text) {
   /** @type {Map<number, number> | undefined} */
   let closingParentheses;
 
+  function getClosingParentheses() {
+    if (!closingParentheses) {
+      closingParentheses = new Map();
+      /** @type {number[]} */
+      const openings = [];
+      for (let i = 0; i < text.length; i++) {
+        if (text[i] === "\\") i++;
+        else if (text[i] === "(") openings.push(i);
+        else if (text[i] === ")" && openings.length) {
+          const start = openings.pop();
+          if (start !== undefined) closingParentheses.set(start, i);
+        }
+      }
+    }
+    return closingParentheses;
+  }
+
   return (match, offset, extend = false) => {
     // Matches arrive in order, so record context once instead of rescanning
     // the whole prefix for every URL.
@@ -323,25 +340,50 @@ function createMarkdownDestinationBounder(text) {
       }
     }
 
+    if (extend) {
+      const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
+      const referenceDefinition = text.slice(lineStart, offset).match(/^ {0,3}\[(?:\\.|[^\]\\])+\]:[ \t]*/);
+      if (referenceDefinition) {
+        const destinationStart = lineStart + referenceDefinition[0].length;
+        if (offset >= destinationStart) {
+          const lineEnd = text.indexOf("\n", destinationStart);
+          let destinationEnd = lineEnd === -1 ? text.length : lineEnd;
+          if (text[destinationStart] === "<") {
+            const angleEnd = text.indexOf(">", destinationStart + 1);
+            if (angleEnd === -1 || angleEnd >= destinationEnd) return "";
+            destinationEnd = angleEnd;
+          } else {
+            const whitespace = text.slice(destinationStart, destinationEnd).search(/[ \t\r]/);
+            if (whitespace !== -1) destinationEnd = destinationStart + whitespace;
+          }
+          if (offset < destinationEnd) return text.slice(offset, destinationEnd);
+        }
+      }
+
+      const linkOpening = lastMatchedBracket + 1;
+      if (lastMatchedBracket !== -1 && text[linkOpening] === "(") {
+        let destinationStart = linkOpening + 1;
+        while (destinationStart < text.length && /\s/.test(text[destinationStart])) destinationStart++;
+        const destinationEnd = getClosingParentheses().get(linkOpening);
+        if (destinationEnd !== undefined && offset >= destinationStart && offset < destinationEnd) {
+          if (text[destinationStart] === "<") {
+            const angleEnd = text.indexOf(">", destinationStart + 1);
+            if (angleEnd !== -1 && angleEnd < destinationEnd && offset < angleEnd) return text.slice(offset, angleEnd);
+          } else {
+            const whitespace = text.slice(destinationStart, destinationEnd).search(/\s/);
+            const tokenEnd = whitespace === -1 ? destinationEnd : destinationStart + whitespace;
+            if (offset < tokenEnd) return text.slice(offset, tokenEnd);
+          }
+        }
+      }
+    }
+
     let opening = offset - 1;
     if (text[opening] === "<") opening--;
     while (opening >= 0 && /\s/.test(text[opening])) opening--;
     if (opening < 1 || text[opening] !== "(" || lastMatchedBracket !== opening - 1) return match;
 
-    if (!closingParentheses) {
-      closingParentheses = new Map();
-      /** @type {number[]} */
-      const openings = [];
-      for (let i = 0; i < text.length; i++) {
-        if (text[i] === "\\") i++;
-        else if (text[i] === "(") openings.push(i);
-        else if (text[i] === ")" && openings.length) {
-          const start = openings.pop();
-          if (start !== undefined) closingParentheses.set(start, i);
-        }
-      }
-    }
-    const closing = closingParentheses.get(opening);
+    const closing = getClosingParentheses().get(opening);
     if (closing === undefined) return match;
     if (extend) {
       const angleEnd = text[offset - 1] === "<" ? text.indexOf(">", offset) : -1;
@@ -350,6 +392,153 @@ function createMarkdownDestinationBounder(text) {
     }
     return match.slice(0, Math.max(0, Math.min(match.length, closing - offset)));
   };
+}
+
+/**
+ * Marks fenced and inline Markdown code so email-like source text is not rewritten.
+ * @param {string} text
+ * @returns {Uint8Array}
+ */
+function createMarkdownCodeMap(text) {
+  const codeAt = new Uint8Array(text.length);
+  for (const [start, end] of getFencedCodeRanges(text)) codeAt.fill(1, start, end);
+
+  for (let i = 0; i < text.length;) {
+    if (codeAt[i] || text[i] !== "`") {
+      i++;
+      continue;
+    }
+
+    const start = i;
+    while (i < text.length && text[i] === "`") i++;
+    const delimiterLength = i - start;
+    let search = i;
+    let close = -1;
+    while (search < text.length) {
+      if (codeAt[search] || text[search] !== "`") {
+        search++;
+        continue;
+      }
+      const runStart = search;
+      while (search < text.length && !codeAt[search] && text[search] === "`") search++;
+      if (search - runStart === delimiterLength) {
+        close = runStart;
+        break;
+      }
+    }
+    if (close === -1) continue;
+    codeAt.fill(1, start, close + delimiterLength);
+    i = close + delimiterLength;
+  }
+  return codeAt;
+}
+
+/**
+ * Returns a valid email domain beginning immediately after an at sign.
+ * @param {string} text
+ * @param {number} at
+ * @returns {string}
+ */
+function emailDomainAt(text, at) {
+  const domain = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,}/i.exec(text.slice(at + 1))?.[0] || "";
+  if (!domain || /[a-z0-9_-]/i.test(text[at + domain.length + 1] || "")) return "";
+  return domain;
+}
+
+/**
+ * Checks whether an at sign is part of a complete email autolink candidate.
+ * @param {string} text
+ * @param {number} at
+ * @returns {boolean}
+ */
+function isEmailAutolinkAt(text, at) {
+  const localPart = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.exec(text.slice(0, at))?.[0] || "";
+  if (!localPart || !/[a-z0-9]/i.test(localPart) || localPart.startsWith(".") || localPart.endsWith(".") || localPart.includes("..") || text[at - localPart.length - 1] === "@") {
+    return false;
+  }
+  return Boolean(emailDomainAt(text, at));
+}
+
+/**
+ * Returns the opening angle bracket for a complete angle-bracketed email.
+ * @param {string} text
+ * @param {number} at
+ * @returns {number}
+ */
+function angleBracketEmailStart(text, at) {
+  if (!isEmailAutolinkAt(text, at)) return -1;
+  const start = text.lastIndexOf("<", at);
+  if (start === -1 || /[<>\s]/.test(text.slice(start + 1, at))) return -1;
+  return text[at + 1 + emailDomainAt(text, at).length] === ">" ? start : -1;
+}
+
+/**
+ * Marks characters inside loosely scanned HTML tag regions and quoted values.
+ * @param {string} text
+ * @returns {{htmlTagAt: Uint8Array, htmlTagQuotedAt: Uint8Array}}
+ */
+function createHtmlTagMaps(text) {
+  const htmlTagAt = new Uint8Array(text.length);
+  const htmlTagQuotedAt = new Uint8Array(text.length);
+  const maxHtmlTagLength = 4096;
+  let inHtmlTag = false;
+  let htmlQuote = "";
+  let htmlTagStart = -1;
+  for (let i = 0; i < text.length; i++) {
+    const character = text[i];
+    if (inHtmlTag && ((/\r|\n/.test(character) && htmlQuote) || i - htmlTagStart >= maxHtmlTagLength)) {
+      inHtmlTag = false;
+      htmlQuote = "";
+      htmlTagStart = -1;
+    }
+    if (!inHtmlTag && character === "<" && /[a-z]/i.test(text[i + 1] || "")) {
+      let tagNameEnd = i + 2;
+      while (/[a-z0-9:-]/i.test(text[tagNameEnd] || "")) tagNameEnd++;
+      if (/[\s/>]/.test(text[tagNameEnd] || "")) {
+        inHtmlTag = true;
+        htmlTagStart = i;
+      }
+    }
+    if (!inHtmlTag) continue;
+    htmlTagAt[i] = 1;
+    htmlTagQuotedAt[i] = htmlQuote ? 1 : 0;
+    if (htmlQuote) {
+      if (character === htmlQuote) htmlQuote = "";
+    } else if (character === '"' || character === "'") {
+      htmlQuote = character;
+    } else if (character === ">") {
+      inHtmlTag = false;
+      htmlTagStart = -1;
+    }
+  }
+  return { htmlTagAt, htmlTagQuotedAt };
+}
+
+/**
+ * Neutralizes angle-bracket email autolinks whose local parts contain Markdown
+ * code delimiters before the code-region policy splits their surrounding text.
+ * @param {string} text
+ * @returns {string}
+ */
+function neutralizeCodeDelimitedAngleEmails(text) {
+  const codeAt = createMarkdownCodeMap(text);
+  const { htmlTagQuotedAt } = createHtmlTagMaps(text);
+  const boundDestination = createMarkdownDestinationBounder(text);
+  const angleEmailRegex = /<([^<>\s]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,})>/gi;
+  let output = "";
+  let position = 0;
+  let match;
+  while ((match = angleEmailRegex.exec(text))) {
+    const at = match.index + match[0].indexOf("@");
+    const localPart = match[1].slice(0, match[1].indexOf("@"));
+    if (!localPart.includes("`") || codeAt[match.index] || htmlTagQuotedAt[at] || boundDestination("", at, true) || !isEmailAutolinkAt(text, at)) {
+      continue;
+    }
+    const domain = match[1].slice(match[1].indexOf("@") + 1).replace(/^www\./i, value => `${value.slice(0, -1)}[.]`);
+    output += text.slice(position, at) + "(at)" + domain;
+    position = match.index + match[0].length - 1;
+  }
+  return position === 0 ? text : output + text.slice(position);
 }
 
 /**
@@ -840,45 +1029,15 @@ function sanitizeUrlDomains(s, allowed) {
     return prefix + (sanitized ? `(${sanitized}/redacted)` : "(redacted)") + suffix;
   }
 
-  // Scan URLs and www. candidates once from left to right. Explicit HTTPS URLs
+  // Scan URL and email autolink candidates once from left to right. Explicit HTTPS URLs
   // are skipped only to a Markdown boundary, or through their enclosing link
   // destination, so emphasis and adjacent links cannot hide another autolink.
-  const urlOrWwwRegex = /https:\/\/|(^|[^a-z0-9])(www\.)/gi;
+  const autolinkRegex = /https:\/\/|\/(?=\/)|(?<=[a-z0-9.!#$%&'*+/=?^_`{|}~-])@(?=[a-z0-9_-]+(?:\.+[a-z0-9_-]|>))(www\.)?|(^|[^a-z0-9])(www\.)/gi;
+  const boundDestination = createMarkdownDestinationBounder(s);
   const parts = [];
   const authorityUserinfoAt = new Uint8Array(s.length + 1);
-  const htmlTagAt = new Uint8Array(s.length);
-  const htmlTagQuotedAt = new Uint8Array(s.length);
-  const maxHtmlTagLength = 4096;
-  let inHtmlTag = false;
-  let htmlQuote = "";
-  let htmlTagStart = -1;
-  for (let i = 0; i < s.length; i++) {
-    const character = s[i];
-    if (inHtmlTag && ((/\r|\n/.test(character) && htmlQuote) || i - htmlTagStart >= maxHtmlTagLength)) {
-      inHtmlTag = false;
-      htmlQuote = "";
-      htmlTagStart = -1;
-    }
-    if (!inHtmlTag && character === "<" && /[a-z]/i.test(s[i + 1] || "")) {
-      let tagNameEnd = i + 2;
-      while (/[a-z0-9:-]/i.test(s[tagNameEnd] || "")) tagNameEnd++;
-      if (/[\s/>]/.test(s[tagNameEnd] || "")) {
-        inHtmlTag = true;
-        htmlTagStart = i;
-      }
-    }
-    if (!inHtmlTag) continue;
-    htmlTagAt[i] = 1;
-    htmlTagQuotedAt[i] = htmlQuote ? 1 : 0;
-    if (htmlQuote) {
-      if (character === htmlQuote) htmlQuote = "";
-    } else if (character === '"' || character === "'") {
-      htmlQuote = character;
-    } else if (character === ">") {
-      inHtmlTag = false;
-      htmlTagStart = -1;
-    }
-  }
+  const { htmlTagAt, htmlTagQuotedAt } = createHtmlTagMaps(s);
+  const codeAt = createMarkdownCodeMap(s);
   let hasAuthorityUserinfo = false;
   for (let i = s.length - 1; i >= 0; i--) {
     const character = s[i];
@@ -890,8 +1049,32 @@ function sanitizeUrlDomains(s, allowed) {
     authorityUserinfoAt[i] = hasAuthorityUserinfo ? 1 : 0;
   }
   let position = 0;
+  let relativeDestinationEnd = 0;
   let match;
-  while ((match = urlOrWwwRegex.exec(s))) {
+  while ((match = autolinkRegex.exec(s))) {
+    if (match[0] === "/") {
+      // Protect email-like text inside a Markdown destination, not in bare
+      // protocol-relative text where GFM can autolink the address separately.
+      if (match.index >= relativeDestinationEnd) relativeDestinationEnd = match.index + boundDestination("", match.index, true).length;
+      continue;
+    }
+    if (match[0][0] === "@" && match[2] === undefined) {
+      const angleEmailStart = angleBracketEmailStart(s, match.index);
+      if (
+        !isEmailAutolinkAt(s, match.index) ||
+        match.index < relativeDestinationEnd ||
+        boundDestination("", match.index, true) ||
+        htmlTagQuotedAt[match.index] ||
+        (codeAt[match.index] && (angleEmailStart === -1 || codeAt[angleEmailStart]))
+      ) {
+        continue;
+      }
+      parts.push(s.slice(position, match.index), "(at)");
+      // A www. domain must not become a separate autolink after replacing @.
+      if (match[1]) parts.push(match[1].slice(0, -1), "[.]");
+      position = autolinkRegex.lastIndex;
+      continue;
+    }
     parts.push(s.slice(position, match.index));
     if (match[0].toLowerCase() === "https://") {
       const destinationPrefix = /\]\(\s*$/.test(s.slice(position, match.index));
@@ -900,6 +1083,7 @@ function sanitizeUrlDomains(s, allowed) {
       for (; end < s.length; end++) {
         const character = s[end];
         if (character === "\\" && end + 1 < s.length) {
+          if (/\s/.test(s[end + 1])) break;
           end++;
         } else if (character === "(") {
           depth++;
@@ -911,16 +1095,16 @@ function sanitizeUrlDomains(s, allowed) {
           depth--;
         } else if (destinationPrefix && character === "]") {
           break;
-        } else if (!destinationPrefix && /[\s<>`*~|\[\]]/.test(character)) {
+        } else if (/\s/.test(character) || (!destinationPrefix && /[<>`*|\[\]]/.test(character))) {
           break;
         }
       }
       parts.push(s.slice(match.index, end));
       position = end;
-      urlOrWwwRegex.lastIndex = end;
+      autolinkRegex.lastIndex = end;
     } else {
-      const prefix = match[1];
-      const candidateStart = match.index + match[0].length - match[2].length;
+      const prefix = match[2];
+      const candidateStart = match.index + match[0].length - match[3].length;
       const hasAuthorityUserinfo = authorityUserinfoAt[candidateStart] === 1;
       const isHtmlTagCandidate = htmlTagAt[candidateStart] === 1;
       let end = candidateStart;
@@ -955,7 +1139,7 @@ function sanitizeUrlDomains(s, allowed) {
       const candidate = s.slice(candidateStart, end);
       parts.push(prefix + filterWwwUrl("", candidate));
       position = end;
-      urlOrWwwRegex.lastIndex = end;
+      autolinkRegex.lastIndex = end;
     }
   }
 
@@ -1896,6 +2080,56 @@ function applyTruncation(content, maxLength, maxLines) {
 }
 
 /**
+ * HTML5 named character references whose expansion contains ASCII, excluding
+ * amp/lt/gt (decoded explicitly) and quot/apos (kept inert so image attribute
+ * boundaries stay stable; see preserveImageAttributeQuotes). Names are case-sensitive.
+ * Generated from the WHATWG entity table.
+ * @type {Record<string, string>}
+ */
+const ASCII_NAMED_ENTITIES = {
+  ast: "*",
+  bne: "=\u20E5",
+  bsol: "\\",
+  colon: ":",
+  comma: ",",
+  DiacriticalGrave: "`",
+  dollar: "$",
+  equals: "=",
+  excl: "!",
+  fjlig: "fj",
+  grave: "`",
+  Hat: "^",
+  lbrace: "{",
+  lbrack: "[",
+  lcub: "{",
+  lowbar: "_",
+  lpar: "(",
+  lsqb: "[",
+  midast: "*",
+  NewLine: "\n",
+  num: "#",
+  nvgt: ">\u20D2",
+  nvlt: "<\u20D2",
+  percnt: "%",
+  period: ".",
+  plus: "+",
+  quest: "?",
+  rbrace: "}",
+  rbrack: "]",
+  rcub: "}",
+  rpar: ")",
+  rsqb: "]",
+  semi: ";",
+  sol: "/",
+  Tab: "\t",
+  UnderBar: "_",
+  verbar: "|",
+  vert: "|",
+  VerticalLine: "|",
+};
+const ASCII_NAMED_ENTITY_REGEX = new RegExp(`&(?:amp;)?(${Object.keys(ASCII_NAMED_ENTITIES).join("|")});`, "g");
+
+/**
  * Decodes HTML entities to prevent bypass of @mention detection and to ensure
  * HTML-encoded characters do not persist in sanitized output (e.g. &gt; in titles).
  * Handles named entities (e.g., &commat;, &gt;, &lt;, &amp;, &shy;, &zwnj;, &zwj;,
@@ -1926,6 +2160,11 @@ function decodeHtmlEntities(text) {
   result = result.replace(/&(?:amp;)?lt;/gi, "<");
   // &amp; and &amp;amp; → & (decoded after gt/lt so &amp;gt; is already handled above)
   result = result.replace(/&(?:amp;)?amp;/gi, "&");
+
+  // Decode every other HTML5 named entity that yields ASCII (e.g. &colon;, &sol;,
+  // &period;). Renderers decode these, so leaving them encoded would let
+  // https&colon;//evil.example bypass URL protocol and domain filtering.
+  result = result.replace(ASCII_NAMED_ENTITY_REGEX, (_match, name) => ASCII_NAMED_ENTITIES[name]);
 
   // Decode named entities for invisible/formatting characters that are stripped in
   // hardenUnicodeText Step 3. Without this, the named-entity forms survive entity
@@ -2050,9 +2289,10 @@ const HOMOGLYPH_REGEX = new RegExp("[" + Object.keys(HOMOGLYPH_MAP).join("") + "
  * to ensure consistent text processing and prevent visual spoofing.
  *
  * @param {string} text - Input text to harden
+ * @param {{decodeEntities?: boolean}} [options]
  * @returns {string} Hardened text with Unicode security applied
  */
-function hardenUnicodeText(text) {
+function hardenUnicodeText(text, { decodeEntities = true } = {}) {
   if (!text || typeof text !== "string") {
     return "";
   }
@@ -2066,7 +2306,7 @@ function hardenUnicodeText(text) {
   // Step 2: Decode HTML entities to prevent @mention bypass
   // This MUST happen early, before any other processing, to ensure entities
   // are converted to their actual characters for proper sanitization
-  result = decodeHtmlEntities(result);
+  if (decodeEntities) result = decodeHtmlEntities(result);
 
   // Step 3: Strip invisible zero-width characters that can hide content
   // These include: zero-width space, zero-width non-joiner, zero-width joiner,
@@ -2127,17 +2367,23 @@ function preserveImageAttributeQuotes(text) {
     let position = index + opening[0].length;
     let quote = "";
     let start = position;
-    for (; position < text.length && text[position] !== "\n" && text[position] !== "\r"; position++) {
+    let quoteHasNewline = false;
+    for (; position < text.length; position++) {
       const character = text[position];
       if (quote) {
+        if (character === "\n" || character === "\r") quoteHasNewline = true;
+        if (quoteHasNewline && character === "<" && /^<img\b/i.test(text.slice(position, position + 5))) break;
         if (character !== quote) continue;
-        const value = canonicalizePublicationText(text.slice(start, position)).replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+        let value = canonicalizePublicationText(text.slice(start, position));
+        if (/(?:^|\s)src\s*=\s*$/i.test(text.slice(index + opening[0].length, start - 1))) value = stripUrlIgnorableWhitespace(value);
+        value = value.replace(/"/g, "&quot;").replace(/'/g, "&apos;");
         fragments.push(text.slice(written, start), value);
         written = position;
         quote = "";
       } else if (character === '"' || character === "'") {
         quote = character;
         start = position + 1;
+        quoteHasNewline = false;
       } else if (character === "=") {
         let valueStart = position + 1;
         while (/[ \t]/.test(text[valueStart] || "")) valueStart++;
@@ -2146,7 +2392,9 @@ function preserveImageAttributeQuotes(text) {
         while (end < text.length && !/[\s<>]/.test(text[end])) end++;
         const raw = text.slice(valueStart, end);
         if (raw && !/["'`=]/.test(raw)) {
-          const value = canonicalizePublicationText(raw).replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+          let value = canonicalizePublicationText(raw);
+          if (/(?:^|\s)src\s*$/i.test(text.slice(index + opening[0].length, position))) value = stripUrlIgnorableWhitespace(value);
+          value = value.replace(/"/g, "&quot;").replace(/'/g, "&apos;");
           if (value !== raw) {
             fragments.push(text.slice(written, valueStart), `"${value}"`);
             written = end;
@@ -2162,6 +2410,66 @@ function preserveImageAttributeQuotes(text) {
 }
 
 /**
+ * Decode reference destinations before encoded whitespace becomes a boundary.
+ * @param {string} text
+ * @returns {string}
+ */
+function normalizeReferenceDestinations(text) {
+  return text.replace(/(^ {0,3}\[[^\]\r\n]+\]:[ \t]*)([^<\s]+)(?=[ \t\r\n]|$)/gm, (match, prefix, destination) => {
+    if (!destination.includes("&")) return match;
+    const decoded = canonicalizePublicationText(destination);
+    const normalized = stripUrlIgnorableWhitespace(decoded);
+    return isExplicitUrlDestination(normalized) ? prefix + normalized : match;
+  });
+}
+
+/**
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isExplicitUrlDestination(text) {
+  return /^(?:[a-z][a-z0-9+.-]*:|[/\\]{2})/i.test(text);
+}
+
+/**
+ * Normalize ignorable URL characters only inside explicit Markdown destinations.
+ * Precompute destination ends so malformed repeated openers stay linear.
+ * @param {string} text
+ * @returns {string}
+ */
+function normalizeMarkdownUrlDestinations(text) {
+  const bareEnds = new Uint32Array(text.length + 1);
+  const angleEnds = new Uint32Array(text.length + 1);
+  bareEnds[text.length] = angleEnds[text.length] = text.length;
+  for (let i = text.length - 1; i >= 0; i--) {
+    bareEnds[i] = /[ <>)]/.test(text[i]) ? i : bareEnds[i + 1];
+    angleEnds[i] = /[<>]/.test(text[i]) ? i : angleEnds[i + 1];
+  }
+
+  const openings = /\]\([ \t]*|^ {0,3}\[[^\]\r\n]+\]:[ \t]*/gm;
+  // The prefix cannot cross another opener, so failed candidates are linear too.
+  const urlPrefix = /(?:[a-z](?:[a-z0-9+.-]|[\t\r\n])*:|[/\\][\t\r\n]*[/\\])/iy;
+  const fragments = [];
+  let written = 0;
+  for (let opening; (opening = openings.exec(text));) {
+    let start = openings.lastIndex;
+    const angle = text[start] === "<";
+    if (angle) start++;
+    else if (!opening[0].startsWith("](")) continue;
+    else if (text[start] === "(") start++;
+    urlPrefix.lastIndex = start;
+    if (!urlPrefix.test(text)) continue;
+    const end = angle ? angleEnds[start] : bareEnds[start];
+    if (text[end] !== (angle ? ">" : ")")) continue;
+    fragments.push(text.slice(written, start), stripUrlIgnorableWhitespace(text.slice(start, end)));
+    written = end;
+    openings.lastIndex = end + 1;
+  }
+  fragments.push(text.slice(written));
+  return fragments.join("");
+}
+
+/**
  * Stabilize encodings before applying policies that downstream renderers must not bypass.
  * @param {string} text
  * @param {{preserveImageAttributes?: boolean}} [options]
@@ -2169,9 +2477,15 @@ function preserveImageAttributeQuotes(text) {
  */
 function canonicalizePublicationText(text, { preserveImageAttributes = false } = {}) {
   for (let pass = 0; pass < 16; pass++) {
-    const normalized = hardenUnicodeText(preserveImageAttributes ? preserveImageAttributeQuotes(text) : text)
-      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    const preserveCodeEntities = preserveImageAttributes && process.env[SAFE_OUTPUTS_URLS_ENV] === SAFE_OUTPUTS_URLS_ALLOWED_OR_CODE_REGION;
+    const hardened = preserveCodeEntities
+      ? applyToNonCodeRegions(
+          text,
+          segment => hardenUnicodeText(normalizeReferenceDestinations(preserveImageAttributeQuotes(segment))),
+          segment => hardenUnicodeText(segment, { decodeEntities: false })
+        )
+      : hardenUnicodeText(preserveImageAttributes ? normalizeReferenceDestinations(preserveImageAttributeQuotes(text)) : text);
+    const normalized = hardened.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
     if (normalized === text) return normalized;
     text = normalized;
   }
@@ -2270,17 +2584,23 @@ function sanitizeContentCore(content, maxLength, maxBotMentions, maxLines) {
  * @returns {string}
  */
 function applyURLSanitizationPolicy(content, allowedDomains) {
+  // URL parsers discard these characters even within the scheme and slashes.
+  // Limit normalization to explicit Markdown destinations; prose is unchanged.
+  const normalizeDestinations = s =>
+    normalizeMarkdownUrlDestinations(s).replace(/(^ {0,3}\[[^\]\r\n]+\]:[ \t]*)([a-z](?:[a-z0-9+.-]|[\t\r\n])*:[\t\r\n]*\/[\t\r\n]*\/)/gim, (_match, prefix, scheme) => prefix + stripUrlIgnorableWhitespace(scheme));
   const urlPolicy = process.env[SAFE_OUTPUTS_URLS_ENV] || SAFE_OUTPUTS_URLS_ALLOWED_ONLY;
   if (urlPolicy === SAFE_OUTPUTS_URLS_ALLOWED_OR_CODE_REGION) {
     // Preserve fenced/inline code regions (including ```suggestion blocks) verbatim.
     // This avoids corrupting patch payloads while still sanitizing prose.
-    let sanitized = applyToNonCodeRegions(content, sanitizeUrlProtocols);
+    let sanitized = applyToNonCodeRegions(content, normalizeDestinations);
+    sanitized = neutralizeCodeDelimitedAngleEmails(sanitized);
+    sanitized = applyToNonCodeRegions(sanitized, sanitizeUrlProtocols);
     sanitized = applyToNonCodeRegions(sanitized, s => sanitizeUrlDomains(s, allowedDomains));
     return sanitized;
   }
   // Default policy ("allowed-only"): sanitize URLs in all content regions,
   // including fenced and inline code spans.
-  let sanitized = sanitizeUrlProtocols(content);
+  let sanitized = sanitizeUrlProtocols(normalizeDestinations(content));
   sanitized = sanitizeUrlDomains(sanitized, allowedDomains);
   return sanitized;
 }

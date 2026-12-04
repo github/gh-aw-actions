@@ -93,7 +93,7 @@ function checkCheckpoint(ledger, { dropped, observations }) {
 }
 
 function registerTests({ describe, it }) {
-  describe("shared v4 queue conformance fixtures", () => {
+  describe("shared v5 queue conformance fixtures", () => {
     it("regenerates the shared lifecycle fixture byte for byte", () => assert.equal(canonical(buildFixtures()), canonical(sharedPrefix)));
     it("replays every prefix of the shared lifecycle ledger", () => checkLedger(sharedPrefix));
     it("restores the shared checkpoint to the pruned projection", () => checkCheckpoint(sharedPrefix, { dropped: ["c"], observations: 0 }));
@@ -110,6 +110,15 @@ function registerTests({ describe, it }) {
       it(`shared continuation rejection: ${rejection.name}`, () =>
         assert.throws(
           () => replayTransactions([...continuation.commits.slice(0, rejection.base), ...rejection.extra, rejection.commit]),
+          error => errorCode(error) === rejection.code
+        ));
+    const steering = sharedPrefix.steering;
+    it("replays every prefix of the shared steering ledger", () => checkLedger(steering));
+    it("restores the shared steering checkpoint to the pruned projection", () => checkCheckpoint(steering, { dropped: ["t"], observations: 0 }));
+    for (const rejection of steering.rejections)
+      it(`shared steering rejection: ${rejection.name}`, () =>
+        assert.throws(
+          () => replayTransactions([...steering.commits.slice(0, rejection.base), ...rejection.extra, rejection.commit]),
           error => errorCode(error) === rejection.code
         ));
     it("replays migrate genesis and rejects a late migrate", () => {

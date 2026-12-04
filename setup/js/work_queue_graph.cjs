@@ -7,7 +7,7 @@ const { decimal } = require("./work_queue_policy.cjs");
 const { expectedGitHubHost } = require("./work_queue_host.cjs");
 
 const WORK_REQUIRED = ["kind", "work_id", "graph_id", "node_key", "pool", "priority", "fairness_key", "worker_profile", "payload", "depends_on"];
-const WORK_OPTIONAL = ["subject", "backing_issue", "replacement_of", "continuation"];
+const WORK_OPTIONAL = ["subject", "tracker", "replacement_of", "continuation"];
 const RESOURCE_FIELDS = ["kind", "host", "repository", "repository_id", "resource_id", "number"];
 const ISSUE_CONDITIONS = ["completed", "closed", "approved"];
 const CONTINUATION_FIELDS = ["route", "message", "remaining"];
@@ -15,6 +15,9 @@ const CONTINUATION_ROUTES = ["workqueue", "issue"];
 // A continuation message is bounded remaining-work context, never a payload extension.
 const CONTINUATION_MESSAGE_BYTES = 16384;
 const CONTINUATION_REMAINING_MAX = 15;
+// A steering message is one maintainer instruction, rejected rather than truncated.
+const STEER_MESSAGE_BYTES = 1024;
+const STEER_MESSAGES = 8;
 // JavaScript `\s`; pkg/workqueue mirrors this exact set.
 const BLANK = /^\s*$/u;
 
@@ -37,6 +40,24 @@ function validateResource(resource) {
   if (resource.host !== expectedGitHubHost() || !/^[^/\s]+\/[^/\s]+$/.test(resource.repository)) throw queueError("resource_unauthorized", "resource host/repository must be the configured GitHub server and owner/name");
   for (const field of ["repository_id", "resource_id", "number"]) decimal(resource[field], field, "resource_invalid");
   return resource;
+}
+
+/**
+ * A Work tracker: an Issue (resource rules) or a Projects v2 draft card, whose
+ * `resource_id` is the item node ID and `number` the project number. A node ID is
+ * never all digits, so Issue and item trackers share one `issueKey` space.
+ */
+function validateTracker(tracker) {
+  closed(tracker, RESOURCE_FIELDS, [], "tracker", "resource_invalid");
+  if (tracker.kind === "issue") return validateResource(tracker);
+  if (tracker.kind !== "project_item") throw queueError("resource_invalid", "tracker must be an Issue or a project item");
+  for (const field of ["host", "repository"]) identity(tracker[field], field);
+  if (tracker.host !== expectedGitHubHost() || !/^[^/\s]+\/[^/\s]+$/.test(tracker.repository)) throw queueError("resource_unauthorized", "resource host/repository must be the configured GitHub server and owner/name");
+  for (const field of ["repository_id", "number"]) decimal(tracker[field], field, "resource_invalid");
+  const id = tracker.resource_id;
+  if (typeof id !== "string" || !id || Buffer.byteLength(validString(id), "utf8") > 256 || /[\x00-\x1f\x7f]/.test(id)) throw queueError("resource_invalid", "invalid resource_id");
+  if (/^[0-9]+$/.test(id)) throw queueError("resource_invalid", "a project item tracker is identified by its node ID");
+  return tracker;
 }
 
 function validateDependency(dependency) {
@@ -74,6 +95,28 @@ function validateContinuation(continuation) {
   return continuation;
 }
 
+/** Validation of one WorkSteer message: nonblank and bounded in canonical bytes. */
+function validateSteerMessage(message) {
+  validString(message);
+  if (BLANK.test(message)) throw queueError("request_invalid", "steer message must be nonblank");
+  boundedBytes(message, STEER_MESSAGE_BYTES, "steer message");
+  return message;
+}
+
+/** Structural validation of a Work's recorded `steering` list. */
+function validateSteering(entries) {
+  if (!Array.isArray(entries) || entries.length < 1 || entries.length > STEER_MESSAGES) throw queueError("checkpoint_invalid", `checkpoint Work steering must hold 1..${STEER_MESSAGES} messages`);
+  const seen = new Set();
+  for (const entry of entries) {
+    closed(entry, ["comment_id", "message"], [], "checkpoint Work steering", "checkpoint_invalid");
+    identity(entry.comment_id, "comment_id");
+    validateSteerMessage(entry.message);
+    if (seen.has(entry.comment_id)) throw queueError("checkpoint_invalid", "checkpoint Work steering repeats a comment");
+    seen.add(entry.comment_id);
+  }
+  return entries;
+}
+
 function edgeKey(dependency) {
   return dependency.kind === "work" ? `work:${dependency.work_id}` : `gate:${gateKey(dependency.resource, dependency.condition)}`;
 }
@@ -106,7 +149,7 @@ function validateWork(node) {
   }
   if (approvals !== (continuation?.route === "issue" ? 1 : 0)) throw queueError("request_invalid", "exactly an issue-routed continuation carries one approval gate");
   if (Object.hasOwn(node, "subject")) validateResource(node.subject);
-  if (Object.hasOwn(node, "backing_issue") && validateResource(node.backing_issue).kind !== "issue") throw queueError("resource_invalid", "backing Issue must be an Issue");
+  if (Object.hasOwn(node, "tracker")) validateTracker(node.tracker);
   if (Object.hasOwn(node, "replacement_of")) {
     closed(node.replacement_of, ["work_id"], [], "replacement", "request_invalid");
     identity(node.replacement_of.work_id, "replaced Work");
@@ -159,7 +202,7 @@ const admissionIndexes = new WeakMap();
 function admissionIndex(state) {
   let index = admissionIndexes.get(state);
   if (!index) {
-    index = { graphs: new Map(), pending: new Map(), issues: new Map(), approvals: new Map() };
+    index = { graphs: new Map(), pending: new Map(), trackers: new Map(), approvals: new Map() };
     for (const work of state.works.values()) indexAdmittedWork(index, work);
     admissionIndexes.set(state, index);
   }
@@ -172,7 +215,7 @@ function indexAdmittedWork(index, work) {
   graph.vertices.add(`work:${work.work_id}`);
   for (const edge of work.depends_on) if (edge.kind !== "work") graph.vertices.add(edgeKey(edge));
   if (pendingWork(work)) index.pending.set(work.pool, (index.pending.get(work.pool) ?? 0) + 1);
-  if (work.backing_issue) index.issues.set(issueKey(work.backing_issue), work.work_id);
+  if (work.tracker) index.trackers.set(issueKey(work.tracker), work.work_id);
   const approval = approvalGate(work);
   if (approval) index.approvals.set(issueKey(approval.resource), work.work_id);
 }
@@ -186,13 +229,13 @@ function trackWorkState(state, work, previousState) {
   if (before !== after) index.pending.set(work.pool, (index.pending.get(work.pool) ?? 0) + (after ? 1 : -1));
 }
 
-function trackBackingIssue(state, work) {
+function trackTracker(state, work) {
   const index = admissionIndexes.get(state);
-  if (index && work.backing_issue) index.issues.set(issueKey(work.backing_issue), work.work_id);
+  if (index && work.tracker) index.trackers.set(issueKey(work.tracker), work.work_id);
 }
 
-function backingIssueOwner(state, resource) {
-  return admissionIndex(state).issues.get(issueKey(resource));
+function trackerOwner(state, resource) {
+  return admissionIndex(state).trackers.get(issueKey(resource));
 }
 
 /**
@@ -208,10 +251,10 @@ function validateGraphAdmission(state, nodes) {
     validateWork(node);
     if (admitted.has(node.work_id)) throw queueError("graph_invalid", "duplicate node key within one submission");
     admitted.set(node.work_id, node);
-    if (node.backing_issue) {
-      const owner = index.issues.get(issueKey(node.backing_issue));
-      if (owner !== undefined && owner !== node.work_id) throw queueError("issue_binding_conflict", "one Work per backing Issue");
-      for (const other of admitted.values()) if (other !== node && other.backing_issue && issueKey(other.backing_issue) === issueKey(node.backing_issue)) throw queueError("issue_binding_conflict", "one Work per backing Issue");
+    if (node.tracker) {
+      const owner = index.trackers.get(issueKey(node.tracker));
+      if (owner !== undefined && owner !== node.work_id) throw queueError("tracker_binding_conflict", "one Work per tracker");
+      for (const other of admitted.values()) if (other !== node && other.tracker && issueKey(other.tracker) === issueKey(node.tracker)) throw queueError("tracker_binding_conflict", "one Work per tracker");
     }
     const approval = approvalGate(node);
     // One successor per approval resource; finish admits continuations one at a time.
@@ -311,10 +354,12 @@ module.exports = {
   CONTINUATION_REMAINING_MAX,
   CONTINUATION_ROUTES,
   ISSUE_CONDITIONS,
+  STEER_MESSAGES,
+  STEER_MESSAGE_BYTES,
   WORK_OPTIONAL,
   WORK_REQUIRED,
   approvalGate,
-  backingIssueOwner,
+  trackerOwner,
   continuationChild,
   dependencyStatus,
   gateKey,
@@ -323,12 +368,15 @@ module.exports = {
   observationSatisfies,
   resultReferences,
   trackAdmittedWork,
-  trackBackingIssue,
+  trackTracker,
   trackWorkState,
   validateDependency,
   validateGraphAdmission,
   validateResource,
   validateContinuation,
+  validateSteerMessage,
+  validateSteering,
+  validateTracker,
   validateWork,
   workDefinition,
 };

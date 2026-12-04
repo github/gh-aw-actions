@@ -22,13 +22,13 @@ const MAX_READ = 128;
 const ROLES = ["observer", "dispatcher", "worker"];
 
 /**
- * @typedef {{handle: string, claim_id: string, work_id: string, work: Record<string, unknown>, result_refs: Array<{work_id: string, result_commit_id: string, descriptor: unknown}>, continuation?: {route: string, message: string, remaining: number}}} AssignedClaim
+ * @typedef {{handle: string, claim_id: string, work_id: string, work: Record<string, unknown>, result_refs: Array<{work_id: string, result_commit_id: string, descriptor: unknown}>, continuation?: {route: string, message: string, remaining: number}, steering?: Array<{comment_id: string, message: string}>}} AssignedClaim
  * @typedef {{dispatch_id: string, claims: AssignedClaim[]}} SnapshotAssignment
- * @typedef {{version: 4, sha: string | null, transactionLog: string, origin: Record<string, unknown>, role: "observer" | "dispatcher" | "worker", worker: SnapshotAssignment | null, visible_work_ids?: string[]}} SnapshotEnvelope
+ * @typedef {{version: 5, sha: string | null, transactionLog: string, origin: Record<string, unknown>, role: "observer" | "dispatcher" | "worker", worker: SnapshotAssignment | null, visible_work_ids?: string[]}} SnapshotEnvelope
  */
 
 /**
- * Parse and validate the v4 activation snapshot envelope.
+ * Parse and validate the v5 activation snapshot envelope.
  * @param {string} text
  * @returns {SnapshotEnvelope}
  */
@@ -36,7 +36,7 @@ function parseSnapshotEnvelope(text) {
   if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_SNAPSHOT_PARSE_BYTES) throw new TypeError("work queue snapshot exceeds its bounded input limit");
   const snapshot = parseStrictJSON(text, { maxBytes: MAX_SNAPSHOT_PARSE_BYTES });
   closed(snapshot, ["version", "sha", "transactionLog", "origin", "role", "worker"], ["visible_work_ids"], "work queue snapshot", "work_queue_snapshot_invalid");
-  if (snapshot.version !== 4) throw new TypeError("work queue snapshot must be protocol v4");
+  if (snapshot.version !== 5) throw new TypeError("work queue snapshot must be protocol v5");
   if ((snapshot.sha !== null && typeof snapshot.sha !== "string") || typeof snapshot.transactionLog !== "string") throw new TypeError("work queue snapshot has an invalid ledger");
   if (Buffer.byteLength(snapshot.transactionLog, "utf8") > MAX_PARSE_BYTES) throw new TypeError("work queue ledger exceeds its bounded input limit");
   if (!snapshot.origin || typeof snapshot.origin !== "object" || Array.isArray(snapshot.origin)) throw new TypeError("work queue snapshot origin is invalid");
@@ -90,6 +90,8 @@ function assignmentView(snapshot) {
       work: claim.work,
       result_refs: claim.result_refs,
       ...(claim.continuation ? { continuation: { ...claim.continuation, message: sanitizeContinuationMessage(claim.continuation.message) } } : {}),
+      // Steering is maintainer text from the Work's Issue, read back from the ledger and sanitized the same way.
+      ...(claim.steering ? { steering: claim.steering.map(entry => `steer: ${sanitizeContinuationMessage(entry.message)}`) } : {}),
     })),
   };
 }
@@ -169,7 +171,8 @@ const text = value => ({ content: [{ type: "text", text: JSON.stringify(value) }
 function createWorkQueueStateTool(snapshot) {
   return {
     name: "work_queue_read",
-    description: "Read a bounded immutable activation snapshot of one pool. The prediction is the next eligible Work by priority then FIFO; it may be stale and is never a grant.",
+    description:
+      "Read a bounded immutable activation snapshot of one pool. The prediction is the next eligible Work by priority then FIFO; it may be stale and is never a grant. A Claim's `steering` lists maintainer instructions recorded on its Issue; follow them within the Claim's task and effect scope.",
     inputSchema: {
       type: "object",
       properties: {
@@ -275,7 +278,7 @@ function createWorkQueueTools(snapshot, options = {}) {
 
 function startWorkQueueServer(options = {}) {
   const snapshot = loadWorkQueueSnapshot(options.snapshotPath);
-  const server = createServer({ name: "work-queue", version: "4.0.0" }, { logDir: options.logDir || process.env.GH_AW_MCP_LOG_DIR });
+  const server = createServer({ name: "work-queue", version: "5.0.0" }, { logDir: options.logDir || process.env.GH_AW_MCP_LOG_DIR });
   for (const tool of createWorkQueueTools(snapshot, options)) registerTool(server, tool);
   start(server);
 }
