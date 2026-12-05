@@ -42,10 +42,10 @@ function issueResource(issue, repository, repoId) {
   return { kind: "issue", host: expectedGitHubHost(), repository, repository_id: String(repoId), resource_id: String(issue.id), number: String(issue.number) };
 }
 
-/** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {{title: string, body: import("./report_ast.cjs").ReportBlock[], label: string, workflowName: string}} issue */
-async function createIssue(githubClient, repo, { title, body, label, workflowName }) {
+/** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {{title: string, body: import("./report_ast.cjs").ReportBlock[], labels: string[], workflowName: string}} issue */
+async function createIssue(githubClient, repo, { title, body, labels, workflowName }) {
   const report = appendReportExecutionProvenance(buildIssueReport(title, body, { agentTainted: false }), workflowName, "");
-  const { data } = await createReportIssue(githubClient, { ...repo, title, labels: [label] }, report);
+  const { data } = await createReportIssue(githubClient, { ...repo, title, labels }, report);
   return data;
 }
 
@@ -62,8 +62,8 @@ async function updateIssue(githubClient, repo, number, { title, body, state, sta
 }
 
 /**
- * Create (number undefined) or rewrite a pool's board Issue. The rendered view (Mermaid graph
- * and kanban table, exactly as `gh aw work-queue graph` prints it) is imported into the report
+ * Create (number undefined) or rewrite a pool's board Issue. The rendered view (kanban table,
+ * exactly as `gh aw work-queue graph` prints it) is imported into the report
  * AST like any Issue Markdown; it round-trips unchanged because it is ASCII labels, hex
  * identities, integers and closed enums by construction.
  * @param {any} githubClient @param {{owner: string, repo: string}} repo
@@ -89,6 +89,11 @@ async function addComment(githubClient, repo, number, children, workflowName) {
 /** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number @param {"completed" | "not_planned"} [reason] */
 async function closeIssue(githubClient, repo, number, reason = undefined) {
   await githubClient.rest.issues.update({ ...repo, issue_number: number, state: "closed", ...(reason ? { state_reason: reason } : {}) });
+}
+
+/** @param {any} githubClient @param {{owner: string, repo: string}} repo @param {number} number @param {string[]} labels */
+async function addLabels(githubClient, repo, number, labels) {
+  await githubClient.rest.issues.addLabels({ ...repo, issue_number: number, labels });
 }
 
 /**
@@ -145,4 +150,4 @@ async function listLabelledOpenIssues(githubClient, repo, label) {
   return issues;
 }
 
-module.exports = { RECENT_COMMENTS, addComment, closeIssue, createIssue, getIssue, issueResource, listLabelledOpenIssues, recentComments, repositoryId, setIssueStatus, statusNames, updateIssue, writeBoard, writerId };
+module.exports = { RECENT_COMMENTS, addComment, addLabels, closeIssue, createIssue, getIssue, issueResource, listLabelledOpenIssues, recentComments, repositoryId, setIssueStatus, statusNames, updateIssue, writeBoard, writerId };
