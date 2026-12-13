@@ -1,3 +1,9 @@
+---
+name: aw-github-tools
+description: "GitHub reads"
+---
 <gh-cli>
-The `gh` CLI is pre-authenticated. You SHOULD use `gh` commands for all GitHub reads: listing and searching issues, pull requests, discussions, labels, milestones; reading workflow runs, jobs, and artifacts; accessing repository contents, code, and metadata. Use safeoutputs tools for GitHub writes and completion signaling. No GitHub MCP server is available; `gh` is your only way to read from GitHub.
+Use the pre-authenticated `gh` CLI for GitHub reads only. No GitHub MCP server is available. Use the configured safe-output transport for GitHub writes and completion.
+
+Run one `gh` command at a time. Use supported flags such as `--limit` and `--json` instead of piping to shell helpers. If Bash rejects a compound command, try the standalone `gh` read only if allowed. If that read is denied, do not bypass the restriction or switch transports; report the blocker with `report_incomplete` when a required read is blocked and that tool is available.
 </gh-cli>

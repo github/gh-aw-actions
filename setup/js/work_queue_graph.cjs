@@ -6,7 +6,7 @@ const { ASSIGNMENT_BYTES, EFFECTS_BYTES, GRAPH_NODES, MAX_PENDING_WORK, PAYLOAD_
 const { decimal } = require("./work_queue_policy.cjs");
 const { expectedGitHubHost } = require("./work_queue_host.cjs");
 
-const WORK_REQUIRED = ["kind", "work_id", "graph_id", "node_key", "pool", "priority", "fairness_key", "worker_profile", "payload", "depends_on"];
+const WORK_REQUIRED = ["kind", "work_id", "graph_id", "node_key", "pool", "priority", "worker_profile", "payload", "depends_on"];
 const WORK_OPTIONAL = ["subject", "tracker", "replacement_of", "continuation"];
 const RESOURCE_FIELDS = ["kind", "host", "repository", "repository_id", "resource_id", "number"];
 const ISSUE_CONDITIONS = ["completed", "closed", "approved"];
@@ -18,6 +18,8 @@ const CONTINUATION_REMAINING_MAX = 15;
 // A steering message is one maintainer instruction, rejected rather than truncated.
 const STEER_MESSAGE_BYTES = 1024;
 const STEER_MESSAGES = 8;
+// A cancellation message is the worker's stated reason for one failed attempt, rejected rather than truncated.
+const CANCELLATION_MESSAGE_BYTES = 1024;
 // JavaScript `\s`; pkg/workqueue mirrors this exact set.
 const BLANK = /^\s*$/u;
 
@@ -95,12 +97,22 @@ function validateContinuation(continuation) {
   return continuation;
 }
 
+/** One bounded protocol message: valid Unicode, nonblank, at most `limit` canonical bytes. */
+function boundedMessage(message, limit, name) {
+  validString(message);
+  if (BLANK.test(message)) throw queueError("request_invalid", `${name} must be nonblank`);
+  boundedBytes(message, limit, name);
+  return message;
+}
+
 /** Validation of one WorkSteer message: nonblank and bounded in canonical bytes. */
 function validateSteerMessage(message) {
-  validString(message);
-  if (BLANK.test(message)) throw queueError("request_invalid", "steer message must be nonblank");
-  boundedBytes(message, STEER_MESSAGE_BYTES, "steer message");
-  return message;
+  return boundedMessage(message, STEER_MESSAGE_BYTES, "steer message");
+}
+
+/** Validation of one ClaimCancellation message: nonblank and bounded in canonical bytes. */
+function validateCancellationMessage(message) {
+  return boundedMessage(message, CANCELLATION_MESSAGE_BYTES, "cancellation message");
 }
 
 /** Structural validation of a Work's recorded `steering` list. */
@@ -128,7 +140,6 @@ function validateWork(node) {
   for (const field of ["work_id", "graph_id", "node_key", "pool", "worker_profile"]) identity(node[field], field);
   if (node.work_id !== nodeId(node.graph_id, node.node_key)) throw queueError("work_identity_invalid", "Work identity must bind graph_id/node_key");
   integer(node.priority, 1, 5, "priority");
-  identity(node.fairness_key, "fairness key", true, 128);
   if (!node.payload || typeof node.payload !== "object" || Array.isArray(node.payload)) throw queueError("work_invalid", "payload must be a JSON object");
   boundedBytes(node.payload, PAYLOAD_BYTES, "Work payload");
   const continuation = Object.hasOwn(node, "continuation") ? validateContinuation(node.continuation) : undefined;
@@ -178,7 +189,6 @@ function continuationChild(parent, { route, message, remaining }, approval = und
     node_key,
     pool: parent.pool,
     priority: parent.priority,
-    fairness_key: parent.fairness_key,
     worker_profile: parent.worker_profile,
     payload: structuredClone(parent.payload),
     depends_on: [{ kind: "work", work_id: parent.work_id }, ...(approval ? [{ kind: "issue", resource: structuredClone(approval), condition: "approved" }] : [])],
@@ -322,7 +332,7 @@ function observationSatisfies(observation) {
 }
 
 /**
- * @returns {{ready: boolean, reason: string, work_id?: string}}
+ * @returns {{ready: boolean, reason: string, work_id?: string, resource?: Record<string, any>, condition?: string}}
  */
 function dependencyStatus(state, work) {
   for (const edge of work.depends_on) {
@@ -332,8 +342,8 @@ function dependencyStatus(state, work) {
       if (parent.state !== "completed") return { ready: false, reason: "dependency_pending", work_id: edge.work_id };
     } else {
       const observation = state.observations.get(gateKey(edge.resource, edge.condition));
-      if (!observation) return { ready: false, reason: "external_unobserved" };
-      if (!observationSatisfies(observation)) return { ready: false, reason: "external_waiting" };
+      if (!observation) return { ready: false, reason: "external_unobserved", resource: edge.resource, condition: edge.condition };
+      if (!observationSatisfies(observation)) return { ready: false, reason: "external_waiting", resource: edge.resource, condition: edge.condition };
     }
   }
   return { ready: true, reason: "ready" };
@@ -350,6 +360,7 @@ function resultReferences(state, work) {
 }
 
 module.exports = {
+  CANCELLATION_MESSAGE_BYTES,
   CONTINUATION_MESSAGE_BYTES,
   CONTINUATION_REMAINING_MAX,
   CONTINUATION_ROUTES,
@@ -374,6 +385,7 @@ module.exports = {
   validateGraphAdmission,
   validateResource,
   validateContinuation,
+  validateCancellationMessage,
   validateSteerMessage,
   validateSteering,
   validateTracker,

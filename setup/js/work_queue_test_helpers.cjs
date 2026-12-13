@@ -27,7 +27,7 @@ function workerActor(runId = "200", runAttempt = 1, workflow = WORKER_WORKFLOW) 
 /** A v5 Work operation in graph "graph", pool "default", profile "worker". */
 function work(key, overrides = {}) {
   const graphId = overrides.graph_id ?? "graph";
-  return { kind: "Work", work_id: nodeId(graphId, key), graph_id: graphId, node_key: key, pool: "default", priority: 3, fairness_key: "", worker_profile: "worker", payload: { task: key }, depends_on: [], ...overrides };
+  return { kind: "Work", work_id: nodeId(graphId, key), graph_id: graphId, node_key: key, pool: "default", priority: 3, worker_profile: "worker", payload: { task: key }, depends_on: [], ...overrides };
 }
 
 /** Append a validated commit for `kind`/`parameters`/`operations` to a log. */
@@ -43,7 +43,7 @@ function submit(log, works, actor = producer) {
 }
 
 function dispatchParameters(overrides = {}) {
-  return { pool: "default", max_claims: 16, max_dispatches: 16, concurrency: 16, per_account_limit: 0, profiles: PROFILES, ...overrides };
+  return { pool: "default", max_claims: 16, max_dispatches: 16, concurrency: 16, profiles: PROFILES, ...overrides };
 }
 
 /** Plan (after applying `observations`) and commit one dispatch_next; returns the log and decision. */
@@ -82,14 +82,14 @@ function bind(log, dispatchId, actor = workerActor()) {
   return commit(log, actor, "bind", { dispatch_id: dispatchId }, [{ kind: "Bound", dispatch_id: dispatchId, run_id: actor.run_id, run_attempt: actor.run_attempt }]);
 }
 
-/** Finish every open Claim of a Dispatch: "completed" or "failed" per handle (default completed). */
-function finish(log, dispatchId, actor = workerActor(), outcomes = {}, effects = []) {
+/** Finish every open Claim of a Dispatch: "completed" or "failed" per handle (default completed); a failed Claim carries `messages[handle]` as its cancellation message when given. */
+function finish(log, dispatchId, actor = workerActor(), outcomes = {}, effects = [], messages = {}) {
   const state = replayTransactions(log);
   const dispatch = state.dispatches.get(dispatchId);
   const operations = [];
   for (const claim of dispatch.claims.map(id => state.claims.get(id)).filter(member => member.state === "open")) {
     if ((outcomes[claim.handle] ?? "completed") === "completed") operations.push({ kind: "Completion", work_id: claim.work_id, claim_id: claim.claim_id, dispatch_id: dispatchId, claim_handle: claim.handle, effects });
-    else operations.push({ kind: "ClaimCancellation", work_id: claim.work_id, claim_id: claim.claim_id, reason: "worker_failed" });
+    else operations.push({ kind: "ClaimCancellation", work_id: claim.work_id, claim_id: claim.claim_id, reason: "worker_failed", ...(messages[claim.handle] === undefined ? {} : { message: messages[claim.handle] }) });
   }
   return commit(log, actor, "finish", { dispatch_id: dispatchId }, operations);
 }
@@ -228,6 +228,27 @@ function fakeQueueGitHub(initialContents = undefined, { branch = "work-queue", r
 }
 
 /**
+ * Fake Actions run history of a scheduled producer: this run, created at `current`, and the
+ * workflow's preceding scheduled run, created at `previous` (omitted: there is none).
+ * @param {any} githubClient
+ * @param {string} current
+ * @param {string} [previous]
+ * @returns {unknown[]} the recorded listWorkflowRuns requests
+ */
+function withScheduledRuns(githubClient, current, previous) {
+  /** @type {unknown[]} */
+  const listed = [];
+  githubClient.rest.actions.getWorkflowRun = async ({ run_id }) => ({ data: { id: run_id, workflow_id: 7, created_at: current } });
+  githubClient.rest.actions.listWorkflowRuns = async request => {
+    listed.push(request);
+    const runs = [{ id: 4242, created_at: current }];
+    if (previous !== undefined) runs.push({ id: 4241, created_at: previous });
+    return { data: { workflow_runs: runs } };
+  };
+  return listed;
+}
+
+/**
  * The policy a checked-in dispatcher lock compiles into its trusted controls step, with
  * `${{ github.repository }}` bound to `repository` and decoded by the real runtime reader.
  * @param {string} name dispatcher workflow ID
@@ -238,7 +259,12 @@ function compiledDispatcherPolicy(name, repository) {
   // Loaded here, not at import: the repository-level adapter provisions a Go tool.
   const repositoryRoot = require("node:path").join(__dirname, "../../..");
   const { readDocumentMetadata } = require(require("node:path").join(repositoryRoot, "scripts/markdown_metadata_test_adapter.cjs"));
-  const source = require("node:fs").readFileSync(require("node:path").join(repositoryRoot, `.github/workflows/${name}.lock.yml`), "utf8");
+  let source;
+  try {
+    source = require("node:fs").readFileSync(require("node:path").join(repositoryRoot, `.github/workflows/${name}.lock.yml`), "utf8");
+  } catch (error) {
+    throw new Error(`Failed to read ${name}.lock.yml`, { cause: error });
+  }
   const steps = readDocumentMetadata(source).value?.jobs?.safe_outputs?.steps ?? [];
   const controls = steps.find(step => step?.id === "work_queue_controls");
   if (!controls?.env) throw new Error(`${name}.lock.yml has no work_queue_controls step`);
@@ -271,6 +297,7 @@ module.exports = {
   repository,
   submit,
   work,
+  withScheduledRuns,
   workerActor,
   workflowRun,
 };

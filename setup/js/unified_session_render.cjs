@@ -13,9 +13,13 @@ const { ERR_SYSTEM, ERR_VALIDATION } = require("./error_codes.cjs");
 const { validateAgentExecution } = require("./agent_execution.cjs");
 const { DYNAMIC_WORKFLOW_EVENT_TYPES } = require("./dynamic_workflow_session.cjs");
 const { safeInfo } = require("./sanitized_logging.cjs");
+const { inspectSessionCheckpoint } = require("./session_artifact.cjs");
+const { isCollectorSessionCheckpoint, isLegacyAgyCheckpoint, migrateLegacyAgyCheckpointEvent } = require("./session_checkpoint.cjs");
 
 const RUNTIME_TYPES = new Set([
   "session.format",
+  "session.checkpoint",
+  "agy.checkpoint",
   "agent.execution",
   "session.collection",
   "session.collection_warning",
@@ -31,7 +35,9 @@ const RUNTIME_TYPES = new Set([
   "firewall.http_access",
   "firewall.token_usage",
   "firewall.model_routing",
+  "firewall.adaptive_routing",
   "firewall.routing_learning",
+  "firewall.agent_runtime_outcome",
   "model.inventory",
   "model_routing.outcome",
   "model_endpoint.mismatch",
@@ -64,9 +70,14 @@ const RUNTIME_TYPES = new Set([
   "otel.log",
 ]);
 
+/** @param {string} type */
+function isUnifiedRuntimeEventType(type) {
+  return RUNTIME_TYPES.has(type);
+}
+
 /** @param {Array<any>} events @returns {boolean} */
 function isUnifiedSessionTrace(events) {
-  return Array.isArray(events) && events.some(event => event?.provenance?.component || RUNTIME_TYPES.has(event?.type));
+  return Array.isArray(events) && events.some(event => event?.provenance?.component || isUnifiedRuntimeEventType(event?.type));
 }
 
 /** @param {Array<any>} events */
@@ -125,6 +136,10 @@ function eventDetail(event) {
       return fields(data, ["jobId", "result", "durationMs"]);
     case "session.format":
       return `version=${inline(data.version)}`;
+    case "session.checkpoint":
+      return isLegacyAgyCheckpoint(event) ? "native Agy checkpoint" : undefined;
+    case "agy.checkpoint":
+      return "native Agy checkpoint";
     case "session.init":
     case "session.start":
       return fields(data, ["sourceEngine", "model", "sessionId", "reasoningEffort", "cwd"]);
@@ -217,8 +232,11 @@ function eventDetail(event) {
       );
     case "firewall.model_routing":
       return fields(data, ["stage", "routed", "outcome", "selectedModel", "selectedEffort", "router"]);
+    case "firewall.adaptive_routing":
     case "firewall.routing_learning":
       return fields(data, ["mode", "role", "reason", "selected", "ordinary", "would", "exploreAllowed"]);
+    case "firewall.agent_runtime_outcome":
+      return fields(data, ["outcome", "exitCode", "agentTimeoutMinutes", "invocationId"]);
     case "model_routing.outcome":
       return fields(data, ["status", "wireModel", "effectiveEndpoint", "selectedEndpoint", "effort", "appliedEffort", "failureCode"]);
     case "routing.observation":
@@ -370,6 +388,7 @@ function timelineToolKeys(event) {
  * @returns {string}
  */
 function renderUnifiedSession(events, { markdown, maxBytes, maxLineBytes, agentStatistics, agentConversation }) {
+  events = events.filter(event => !isCollectorSessionCheckpoint(event)).map(migrateLegacyAgyCheckpointEvent);
   const headers = events.filter(event => event?.type === "session.format" && event.provenance?.component === "collector");
   if (headers.length) validateSessionFileHeader(events);
   if (headers.length > 1) throw new Error(`${ERR_VALIDATION}: Unified session file contains multiple collector format headers`);
@@ -548,7 +567,10 @@ async function publishUnifiedSessionSummary(filePath) {
   let events;
   try {
     events = [];
-    for (const event of iterateJsonlEvents(fs.readFileSync(filePath, "utf8"))) {
+    const content = fs.readFileSync(filePath);
+    const integrity = inspectSessionCheckpoint(content);
+    if (integrity.status === "invalid") throw new Error(`${ERR_VALIDATION}: ${integrity.reason}`);
+    for (const event of iterateJsonlEvents(content.toString("utf8"))) {
       if (event.type === "json") events.push(event.value);
       else if (event.reason !== "blank") throw event.error;
     }
@@ -575,4 +597,4 @@ async function publishUnifiedSessionSummary(filePath) {
   } else if (core.summary?.addRaw) await core.summary.addRaw(generateCopilotCliStyleSummary(events)).write();
 }
 
-module.exports = { isUnifiedSessionTrace, validateSessionFileHeader, scopedAgentSessions, publicationAgentSessions, renderUnifiedSession, publishUnifiedSessionSummary };
+module.exports = { isUnifiedSessionTrace, isUnifiedRuntimeEventType, validateSessionFileHeader, scopedAgentSessions, publicationAgentSessions, renderUnifiedSession, publishUnifiedSessionSummary };

@@ -2,14 +2,14 @@
 "use strict";
 
 /**
- * Trusted pre-run prepare step for model-routing learning (AW-3, contract 2).
+ * Trusted pre-run prepare step for adaptive routing (AW-3, contract 2).
  *
  * Runs inside the `agent` job immediately before AWF starts. Reads `state.json`
  * from `memory/adaptive-routing/<workflow>`, verifies earlier saves via
  * `routing_save_guard.cjs`, computes quarter-hour test turns and `in_flight`
  * counts on overlapping workflows, writes the bounded JSON evidence summary to a
  * host path outside AWF's agent-visible mounts, and exports trusted outputs
- * (`routing_learning_explore_allowed`, `routing_learning_explore_reason`) for `push_routing_history`.
+ * (`adaptive_routing_explore_allowed`, `adaptive_routing_explore_reason`) for `push_routing_history`.
  */
 
 const fs = require("node:fs");
@@ -17,11 +17,34 @@ const os = require("node:os");
 const path = require("node:path");
 const { ERR_CONFIG, ERR_VALIDATION } = require("./error_codes.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { averages, counts, editScope, emptyState, memory, tokenAverages } = require("./routing_history.cjs");
-const { LIST_PER_PAGE, checkRoutingSaveCoverage, fetchRecentWorkflowRuns, isEligibleRun, settledMinRunNumber } = require("./routing_save_guard.cjs");
+const { BOUNDS, averages, counts, editScope, emptyState, lastOkOf, memory, tokenAverages } = require("./routing_history.cjs");
+const {
+  STATE_FILE,
+  isRecord,
+  routingHistoryBranch,
+  routingScope,
+  isConcreteLevel,
+  readRoutingIdentity,
+  hasRoutingStateEnvelope,
+  hasValidGenerationFence,
+  hasValidScopeRecords,
+  hasRetiredUnexplainedUnverified,
+  routingStateReadGuidance,
+} = require("./routing_history_contract.cjs");
+const {
+  LIST_PER_PAGE,
+  checkRoutingSaveCoverage,
+  epochSeconds,
+  fetchRecentWorkflowRuns,
+  isDefaultBranchWorkflowRef,
+  isEligibleRun,
+  oldestCreatedSecond,
+  runCreatedSecond,
+  settledMinRunNumber,
+  verifyPullRequestTrust,
+  workflowRefTarget,
+} = require("./routing_save_guard.cjs");
 
-const BRANCH_PREFIX = "memory/adaptive-routing/";
-const STATE_FILE = "state.json";
 const TURN_WINDOW_SECONDS = 900;
 const STALE_SECONDS = 30 * 60;
 const MAX_IN_FLIGHT_SECONDS = 24 * 60 * 60;
@@ -32,20 +55,8 @@ const SUMMARY_BYTES = 16 * 1024;
 const MAX_RERUN_ATTEMPT_LOOKUPS = 16;
 const PRE_START_STATUSES = new Set(["requested", "pending", "queued"]);
 
-const EXPLORE_REASONS = Object.freeze(["observe", "rerun", "earlier_run_unsaved", "stale_run", "listing_incomplete", "listing_failed", "before_reset", "older_definition", "unexplained_runs"]);
-const VALID_MODES = new Set(["live", "observe"]);
+const EXPLORE_REASONS = Object.freeze(["rerun", "earlier_run_unsaved", "stale_run", "listing_incomplete", "listing_failed", "before_reset", "older_definition", "unexplained_runs"]);
 const VALID_CONCURRENCY_MODES = new Set(["queued", "overlapping"]);
-const VALID_LEVELS = new Set(["economy", "balanced", "robust", "auto"]);
-const CONCRETE_LEVELS = new Set(["economy", "balanced", "robust"]);
-const WORKFLOW_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/;
-const SCOPE_PART = /^[a-z0-9][a-z0-9-]*$/;
-const GENERATION_HASH_RE = /^[0-9a-f]{64}:[0-9a-f]{64}$/;
-
-/** @param {unknown} value @returns {value is Record<string, any>} */
-const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
-
-/** @param {string} iso */
-const epochSeconds = iso => Math.floor(Date.parse(iso) / 1000);
 
 /** @param {unknown} value */
 const sizeOf = value => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -65,8 +76,8 @@ const firstDenial = denials => EXPLORE_REASONS.find(r => denials.has(r)) || "cle
  */
 function isActiveInFlightHolder(run, nowS, lookbackS, concurrencyMode) {
   if (run.status === "completed") return false;
-  const createdS = typeof run.created_at === "string" ? epochSeconds(run.created_at) : NaN;
-  if (!Number.isFinite(createdS)) return true;
+  const createdS = runCreatedSecond(run);
+  if (createdS === null) return true;
   const ageS = nowS - createdS;
   if (concurrencyMode === "overlapping" && PRE_START_STATUSES.has(run.status) && ageS > STALE_SECONDS) return false;
   if (ageS > Math.max(MAX_IN_FLIGHT_SECONDS, lookbackS)) return false;
@@ -81,7 +92,6 @@ function isActiveInFlightHolder(run, nowS, lookbackS, concurrencyMode) {
  *   this_run: { run_number: number, run_attempt: number, created_at: string },
  *   concurrency_mode?: string,
  *   max_run_time_minutes?: number,
- *   mode?: string,
  *   last_run?: number | null,
  *   default_branch?: string,
  *   now: string,
@@ -98,7 +108,6 @@ function computeTurns(input, activeHoldersOut) {
     listing,
     this_run: thisRun,
     concurrency_mode: concurrencyMode = "overlapping",
-    mode = "live",
     default_branch: defaultBranch = "main",
     max_run_time_minutes: maxRunTimeMinutes = 0,
     last_run: lastRun = null,
@@ -109,10 +118,6 @@ function computeTurns(input, activeHoldersOut) {
     older_active_unknown: rawOlderActiveUnknown = false,
   } = input;
   if (!VALID_CONCURRENCY_MODES.has(concurrencyMode)) throw new Error(`${ERR_VALIDATION}: Invalid concurrency_mode: ${concurrencyMode}`);
-  if (!VALID_MODES.has(mode)) throw new Error(`${ERR_VALIDATION}: Invalid mode: ${mode}`);
-  if (mode === "observe" && concurrencyMode === "queued") {
-    return { allowed: false, turn: true, in_flight: 0, reason: "observe", used: [] };
-  }
   if (!thisRun) throw new Error(`${ERR_VALIDATION}: this_run is required`);
 
   const nowS = epochSeconds(input.now);
@@ -123,7 +128,6 @@ function computeTurns(input, activeHoldersOut) {
 
   if (listing == null) {
     const denials = new Set(["listing_failed"]);
-    if (mode === "observe") denials.add("observe");
     if (thisAttempt !== 1) denials.add("rerun");
     if (isStale) denials.add("stale_run");
     return { allowed: false, turn: false, in_flight: 0, reason: firstDenial(denials), used: [] };
@@ -138,24 +142,18 @@ function computeTurns(input, activeHoldersOut) {
   const used = ordered.map(r => ({ run_number: r.run_number, created_at: r.created_at }));
   for (const r of activeRuns) if (!byNum.has(r.run_number)) used.push({ run_number: r.run_number, created_at: r.created_at });
 
-  let hasUnsaved = false;
-  let historyIncomplete = false;
-  if (mode === "live") {
-    const isNewHistory = reconciledThrough === null && lastRun === null && resetAfterRun === 0 && Array.isArray(unresolvedRuns) && unresolvedRuns.length === 0;
-    /** @type {any} */
-    const guardState = isNewHistory ? null : { last_run: lastRun ?? 0, reconciled_through: reconciledThrough, reset_after_run: resetAfterRun, unresolved_runs: unresolvedRuns };
-    const coverage = checkRoutingSaveCoverage({
-      state: guardState,
-      runNumber: thisNum,
-      defaultBranch,
-      runs: listing.runs,
-      pagesVerified: listing.pages_verified === true,
-      reachesStart,
-      activeRuns,
-    });
-    hasUnsaved = coverage.hasUnsaved;
-    historyIncomplete = coverage.listingIncomplete;
-  }
+  const isNewHistory = reconciledThrough === null && lastRun === null && resetAfterRun === 0 && Array.isArray(unresolvedRuns) && unresolvedRuns.length === 0;
+  /** @type {any} */
+  const guardState = isNewHistory ? null : { last_run: lastRun ?? 0, reconciled_through: reconciledThrough, reset_after_run: resetAfterRun, unresolved_runs: unresolvedRuns };
+  const { hasUnsaved, listingIncomplete: historyIncomplete } = checkRoutingSaveCoverage({
+    state: guardState,
+    runNumber: thisNum,
+    defaultBranch,
+    runs: listing.runs,
+    pagesVerified: listing.pages_verified === true,
+    reachesStart,
+    activeRuns,
+  });
 
   const lookbackS = STALE_SECONDS + maxRunTimeMinutes * 60;
   const oldestCreatedS = ordered.length > 0 ? epochSeconds(ordered[0].created_at) : null;
@@ -164,7 +162,6 @@ function computeTurns(input, activeHoldersOut) {
   const isIncomplete = fetchFailed || listing.pages_verified !== true || historyIncomplete || !reachesLookback || Boolean(rawOlderActiveUnknown);
 
   const denials = new Set();
-  if (mode === "observe") denials.add("observe");
   if (thisAttempt !== 1) denials.add("rerun");
   if (hasUnsaved) denials.add("earlier_run_unsaved");
   if (isStale) denials.add("stale_run");
@@ -240,9 +237,9 @@ function computeTurns(input, activeHoldersOut) {
  *
  * @param {{
  *   state: import("./routing_history.cjs").HistoryState | null,
- *   run: { workflow: string, run: { id: string, number: number, attempt: number }, at: string, generation: string, mode: string, scope: string },
+ *   run: { workflow: string, run: { id: string, number: number, attempt: number }, at: string, generation: string, scope: string },
  *   level: string,
- *   explore?: { allowed?: boolean, reason?: string, mode?: string, share?: boolean, turn?: boolean, in_flight?: number } | null,
+ *   explore?: { allowed?: boolean, reason?: string, mode?: string, turn?: boolean, in_flight?: number } | null,
  * }} options
  */
 function buildSummary({ state: inputState, run, level, explore = null }) {
@@ -254,17 +251,21 @@ function buildSummary({ state: inputState, run, level, explore = null }) {
   const unresolvedSet = new Set(Array.isArray(state.unresolved_runs) ? state.unresolved_runs : []);
   // Deny live exploration on already-reconciled run numbers not explicitly tracked in unresolved_runs
   // (e.g., an out-of-order earlier run reaching prepare after a higher run bootstrapped reconciled_through).
-  const alreadyReconciled = run.mode === "live" && !beforeReset && !olderDef && reconciledThrough !== null && run.run.number <= reconciledThrough && !unresolvedSet.has(run.run.number);
-  if (!beforeReset && gen !== null && run.generation !== gen.hash && run.run.number > gen.since_run) {
-    for (const scope of Object.values(state.scopes)) editScope(scope);
-    state.unexplained = 0;
+  const alreadyReconciled = !beforeReset && !olderDef && reconciledThrough !== null && run.run.number <= reconciledThrough && !unresolvedSet.has(run.run.number);
+  if (hasRetiredUnexplainedUnverified(state.unexplained_window)) {
+    throw new Error(`${ERR_VALIDATION}: ${STATE_FILE} contains retired unexplained_window.unverified`);
   }
-
   const nowS = Date.parse(run.at) / 1000;
-  const scope = state.scopes[run.scope] || { incumbent: null, last_role: null, last_success_seq: 0, pairs: {} };
+  if (!beforeReset && gen !== null && run.generation !== gen.hash && run.run.number > gen.since_run) {
+    for (const scope of Object.values(state.scopes)) editScope(scope, nowS);
+  }
+  const unexplained = Array.isArray(state.unexplained_window?.charged) ? state.unexplained_window.charged.length : state.unexplained;
+
+  const scope = state.scopes[run.scope] || { incumbent: null, seq: 0, pairs: {} };
+  const scopeSeq = typeof scope.seq === "number" ? scope.seq : 0;
   const pairEntries = Object.entries(scope.pairs).map(([name, pair]) => {
     const mem = memory(pair.history, nowS);
-    const { wins, losses } = counts(mem);
+    const { wins, losses } = counts(mem, scopeSeq);
     const { credits, modelCredits, bills } = averages(mem);
     return {
       seen: pair.seen || "",
@@ -277,29 +278,25 @@ function buildSummary({ state: inputState, run, level, explore = null }) {
         model_credits: modelCredits,
         bills,
         tokens: tokenAverages(mem),
-        streak: pair.streak,
         tests: pair.tests,
-        suspended: pair.suspended === null ? null : { pending: pair.suspended.pending, probe_due: scope.last_success_seq > pair.suspended.since_seq },
+        last_ok: lastOkOf(mem),
       },
     };
   });
 
-  const shareRole = scope.last_live_role ?? scope.last_role;
   const ex = {
     allowed: true,
     reason: "clear",
     mode: typeof explore?.mode === "string" ? explore.mode : "queued",
-    share: typeof explore?.share === "boolean" ? explore.share : shareRole !== "test" && shareRole !== "probe",
     turn: typeof explore?.turn === "boolean" ? explore.turn : true,
     in_flight: typeof explore?.in_flight === "number" ? explore.in_flight : 0,
   };
   const denials = new Set();
-  if (run.mode === "observe") denials.add("observe");
   if (run.run.attempt !== 1) denials.add("rerun");
   if (beforeReset) denials.add("before_reset");
   if (olderDef) denials.add("older_definition");
   if (alreadyReconciled) denials.add("listing_incomplete");
-  if (state.unexplained >= UNEXPLAINED_STOP) denials.add("unexplained_runs");
+  if (unexplained >= UNEXPLAINED_STOP) denials.add("unexplained_runs");
   if (explore?.reason && explore.reason !== "clear") denials.add(explore.reason);
   if (denials.size > 0) {
     ex.allowed = false;
@@ -313,7 +310,7 @@ function buildSummary({ state: inputState, run, level, explore = null }) {
     workflow: run.workflow,
     run: { id: run.run.id, number: run.run.number, attempt: run.run.attempt },
     generation: run.generation,
-    mode: run.mode,
+    mode: "live",
     scope: run.scope,
     level,
     explore: ex,
@@ -325,7 +322,7 @@ function buildSummary({ state: inputState, run, level, explore = null }) {
     let dropIndex = -1;
     for (let i = 0; i < pairEntries.length; i += 1) {
       const c = pairEntries[i];
-      if (c.record.pair === scope.incumbent || c.record.suspended !== null) continue;
+      if (c.record.pair === scope.incumbent) continue;
       if (dropIndex === -1 || c.seen < pairEntries[dropIndex].seen || (c.seen === pairEntries[dropIndex].seen && c.record.pair < pairEntries[dropIndex].record.pair)) {
         dropIndex = i;
       }
@@ -348,26 +345,10 @@ function buildSummary({ state: inputState, run, level, explore = null }) {
  * @param {Record<string, string | undefined>} env
  */
 function readPrepareConfig(env) {
-  const workflow = env.GH_AW_ROUTING_WORKFLOW || "";
-  if (!WORKFLOW_ID.test(workflow) || workflow.length > 100 || workflow.endsWith(".lock")) {
-    throw new Error(`${ERR_CONFIG}: GH_AW_ROUTING_WORKFLOW is not a workflow ID: ${JSON.stringify(workflow)}`);
-  }
-  const generation = env.GH_AW_ROUTING_GENERATION || "";
-  if (!GENERATION_HASH_RE.test(generation)) {
-    throw new Error(`${ERR_CONFIG}: GH_AW_ROUTING_GENERATION is not a workflow definition hash`);
-  }
-  const mode = env.GH_AW_ROUTING_MODE || "";
-  if (!VALID_MODES.has(mode)) {
-    throw new Error(`${ERR_CONFIG}: GH_AW_ROUTING_MODE must be observe or live, not ${JSON.stringify(mode)}`);
-  }
-  const engine = env.GH_AW_ROUTING_ENGINE || "";
-  const goal = env.GH_AW_ROUTING_GOAL || "";
-  if (!SCOPE_PART.test(engine) || !SCOPE_PART.test(goal)) {
-    throw new Error(`${ERR_CONFIG}: GH_AW_ROUTING_ENGINE and GH_AW_ROUTING_GOAL must name the routing scope`);
-  }
+  const { workflow, generation, engine, goal } = readRoutingIdentity(env);
   const rawLevel = (env.GH_AW_ROUTING_LEVEL || "auto").trim();
-  const level = VALID_LEVELS.has(rawLevel) ? rawLevel : "auto";
-  const scopeLevel = env.GH_AW_ROUTING_DYNAMIC_LEVEL === "true" && CONCRETE_LEVELS.has(level) ? level : "shared";
+  const level = isConcreteLevel(rawLevel) ? rawLevel : "auto";
+  const scopeLevel = env.GH_AW_ROUTING_DYNAMIC_LEVEL === "true" && level !== "auto" ? level : "shared";
   const concurrencyMode = env.GH_AW_ROUTING_CONCURRENCY_MODE || "overlapping";
   if (!VALID_CONCURRENCY_MODES.has(concurrencyMode)) {
     throw new Error(`${ERR_CONFIG}: GH_AW_ROUTING_CONCURRENCY_MODE must be queued or overlapping, not ${JSON.stringify(concurrencyMode)}`);
@@ -381,10 +362,9 @@ function readPrepareConfig(env) {
   return {
     workflow,
     generation,
-    mode,
-    scope: `${engine}/${goal}/${scopeLevel}`,
+    scope: routingScope(engine, goal, scopeLevel),
     level,
-    branch: BRANCH_PREFIX + workflow,
+    branch: routingHistoryBranch(workflow),
     concurrencyMode,
     maxRunTimeMinutes: Math.ceil(parsedMaxRunTime),
     summaryFile,
@@ -392,22 +372,27 @@ function readPrepareConfig(env) {
 }
 
 /**
- * Validate top-level v2 state.json envelope written by push_routing_history.
+ * Validate top-level v3 state.json envelope written by push_routing_history.
  * @param {unknown} parsed
  * @param {string} workflow
  */
 function isValidPersistedState(parsed, workflow) {
-  if (!isRecord(parsed) || parsed.v !== 2 || parsed.workflow !== workflow || !isRecord(parsed.scopes)) return false;
+  if (!hasRoutingStateEnvelope(parsed, workflow)) return false;
   if (!Number.isSafeInteger(parsed.reset_after_run) || parsed.reset_after_run < 0) return false;
   if (!Number.isSafeInteger(parsed.last_run) || parsed.last_run < 0) return false;
   if (!Number.isSafeInteger(parsed.unexplained) || parsed.unexplained < 0) return false;
-  if (
-    parsed.generation !== null &&
-    (!isRecord(parsed.generation) || typeof parsed.generation.hash !== "string" || !GENERATION_HASH_RE.test(parsed.generation.hash) || !Number.isSafeInteger(parsed.generation.since_run) || parsed.generation.since_run < 1)
-  ) {
-    return false;
+  if (parsed.unexplained_window !== undefined) {
+    const win = parsed.unexplained_window;
+    const reset = parsed.reset_after_run;
+    const maxWindow = BOUNDS.unexplained_window;
+    const validAscUnique = (/** @type {unknown} */ list, /** @type {number} */ minExclusive) =>
+      Array.isArray(list) && list.length <= maxWindow && list.every((n, i) => Number.isSafeInteger(n) && n > 0 && n > minExclusive && (i === 0 || n > list[i - 1]));
+    if (!isRecord(win) || hasRetiredUnexplainedUnverified(win) || !validAscUnique(win.runs, reset) || !validAscUnique(win.charged, reset)) return false;
+    const runSet = new Set(win.runs);
+    if (!win.charged.every(n => runSet.has(n))) return false;
+    if (win.charged.length > parsed.unexplained) return false;
   }
-  return Object.values(parsed.scopes).every(s => isRecord(s) && isRecord(s.pairs));
+  return hasValidGenerationFence(parsed.generation) && hasValidScopeRecords(parsed.scopes);
 }
 
 /**
@@ -426,10 +411,12 @@ async function readStateFromBranch({ githubClient, owner, repo, branch, workflow
       return { status: "unreadable", state: null, sha: "unreadable", readMs, error: "empty content response" };
     }
     const parsed = JSON.parse(Buffer.from(data.content, data.encoding === "base64" ? "base64" : "utf8").toString("utf8"));
+    const sha = typeof data.sha === "string" && data.sha ? data.sha : "present";
     if (!isValidPersistedState(parsed, workflow)) {
-      return { status: "unreadable", state: null, sha: "unreadable", readMs, error: `invalid v2 state.json for ${workflow}` };
+      const detail = routingStateReadGuidance(isRecord(parsed) ? parsed.v : undefined, workflow);
+      return { status: "unreadable", state: null, sha: "unreadable", readMs, error: detail };
     }
-    return { status: "ok", state: /** @type {any} */ parsed, sha: typeof data.sha === "string" && data.sha ? data.sha : "present", readMs };
+    return { status: "ok", state: /** @type {any} */ parsed, sha, readMs };
   } catch (error) {
     const readMs = Date.now() - start;
     const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
@@ -459,8 +446,8 @@ function removeRegularFile(filePath) {
 }
 
 /**
- * Prefer `preferredPath` (`${RUNNER_TEMP}/awf-routing-learning-summary.json`), relocating to
- * `$HOME/.gh-aw-routing-learning/<workflow>-<runId>-<attempt>.json` if `preferredPath` lies inside
+ * Prefer `preferredPath` (`${RUNNER_TEMP}/awf-adaptive-routing-summary.json`), relocating to
+ * `$HOME/.gh-aw-adaptive-routing/<workflow>-<runId>-<attempt>.json` if `preferredPath` lies inside
  * `/tmp` or `GITHUB_WORKSPACE` (e.g. self-hosted runners) or a symlink. AWF's `bootstrap.ts`
  * (`overlapsAgentVisiblePath`) remains the authoritative mount-isolation guard.
  * @param {string} preferredPath
@@ -479,7 +466,7 @@ function resolveSafeSummaryFile(preferredPath, { workflow, runId, attempt, env }
   };
   if (usable(preferredPath)) return preferredPath;
   const home = env.HOME || env.USERPROFILE || os.homedir();
-  const fallback = home ? path.join(home, ".gh-aw-routing-learning", `${workflow}-${runId}-${attempt}.json`) : "";
+  const fallback = home ? path.join(home, ".gh-aw-adaptive-routing", `${workflow}-${runId}-${attempt}.json`) : "";
   return fallback && usable(fallback) ? fallback : null;
 }
 
@@ -492,7 +479,7 @@ function writeSummaryFileExclusive(targetFile, content) {
   const parent = path.dirname(targetFile);
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (isSymlink(parent) || isSymlink(targetFile)) {
-    throw new Error(`${ERR_VALIDATION}: Refusing to write routing learning summary through a symlink`);
+    throw new Error(`${ERR_VALIDATION}: Refusing to write adaptive routing summary through a symlink`);
   }
   removeRegularFile(targetFile);
   const fd = fs.openSync(targetFile, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
@@ -550,43 +537,26 @@ async function enrichRerunAttempts({ githubClient, owner, repo, defaultBranch, r
  *   runId: string,
  *   runNumber: number,
  *   attempt: number,
- *   mode: string,
  *   concurrencyMode: string,
  *   maxRunTimeMinutes: number,
  *   nowIso: string,
  *   state: import("./routing_history.cjs").HistoryState | null,
  * }} options
  */
-async function fetchRunsForPrepare({ githubClient, owner, repo, workflowFile, defaultBranch, runId, runNumber, attempt, mode, concurrencyMode, maxRunTimeMinutes, nowIso, state }) {
-  if (mode === "observe" && concurrencyMode === "queued") {
-    return { listing: null, thisRun: { run_number: runNumber, run_attempt: attempt, created_at: nowIso } };
-  }
-
+async function fetchRunsForPrepare({ githubClient, owner, repo, workflowFile, defaultBranch, runId, runNumber, attempt, concurrencyMode, maxRunTimeMinutes, nowIso, state }) {
   const nowS = epochSeconds(nowIso);
   const lookbackS = STALE_SECONDS + maxRunTimeMinutes * 60;
   const resetAfter = state?.reset_after_run ?? 0;
   const savedFloor = Math.max(typeof state?.reconciled_through === "number" ? state.reconciled_through : 0, resetAfter);
   const pendingUnresolved = new Set(Array.isArray(state?.unresolved_runs) ? state.unresolved_runs.filter(n => Number.isSafeInteger(n) && n > resetAfter && n !== runNumber) : []);
 
-  /** @param {any[]} runs */
-  const oldestCreatedSeconds = runs => {
-    let oldest = Infinity;
-    for (const r of runs) {
-      const createdS = typeof r?.created_at === "string" ? epochSeconds(r.created_at) : NaN;
-      if (!Number.isFinite(createdS)) return NaN;
-      if (createdS < oldest) oldest = createdS;
-    }
-    return oldest;
-  };
-
   /** @param {any[]} page1Runs */
   const needsPage2 = page1Runs => {
     const byNum = new Map();
     for (const r of page1Runs) if (!byNum.has(r.run_number)) byNum.set(r.run_number, r);
-    const oldestS = oldestCreatedSeconds(page1Runs);
+    const oldestS = oldestCreatedSecond(page1Runs);
     // Require strictly older than lookbackS so runs created in the exact cutoff second cannot spill onto page 2 unseen.
     if (concurrencyMode === "overlapping" && (!Number.isFinite(oldestS) || nowS - oldestS <= lookbackS)) return true;
-    if (mode !== "live") return false;
     const reachesFloor = savedFloor > 0 ? settledMinRunNumber(page1Runs) <= savedFloor : state !== null && !state.last_run;
     return !reachesFloor || ![...pendingUnresolved].every(n => byNum.has(n));
   };
@@ -603,11 +573,11 @@ async function fetchRunsForPrepare({ githubClient, owner, repo, workflowFile, de
     reachesStart = fetched.reachesStart;
     pagesVerified = fetched.pagesVerified;
     fetchFailed = fetched.fetchFailed;
-    if (pagesVerified && !reachesStart && mode === "live" && savedFloor > 0 && settledMinRunNumber(allRuns) > savedFloor) {
+    if (pagesVerified && !reachesStart && savedFloor > 0 && settledMinRunNumber(allRuns) > savedFloor) {
       pagesVerified = false;
     }
     if (pagesVerified && !reachesStart && concurrencyMode === "overlapping") {
-      const oldestS = oldestCreatedSeconds(allRuns);
+      const oldestS = oldestCreatedSecond(allRuns);
       if (!Number.isFinite(oldestS) || nowS - oldestS <= lookbackS) pagesVerified = false;
     }
   } catch {
@@ -615,7 +585,7 @@ async function fetchRunsForPrepare({ githubClient, owner, repo, workflowFile, de
   }
 
   // An absent history branch alone is not proof that no earlier opted-in run lost its first save.
-  if (mode === "live" && state === null && !reachesStart) pagesVerified = false;
+  if (state === null && !reachesStart) pagesVerified = false;
 
   let ownListed = allRuns.find(r => r.run_number === runNumber);
   if (!ownListed && typeof githubClient?.rest?.actions?.getWorkflowRun === "function") {
@@ -632,9 +602,7 @@ async function fetchRunsForPrepare({ githubClient, owner, repo, workflowFile, de
     pagesVerified = false;
   }
 
-  if (mode === "live") {
-    allRuns = await enrichRerunAttempts({ githubClient, owner, repo, defaultBranch, runNumber, savedFloor, pendingUnresolved, allRuns });
-  }
+  allRuns = await enrichRerunAttempts({ githubClient, owner, repo, defaultBranch, runNumber, savedFloor, pendingUnresolved, allRuns });
 
   return {
     listing: { runs: allRuns, pages_verified: pagesVerified, reaches_start: reachesStart, ...(fetchFailed ? { fetch_failed: true } : {}) },
@@ -659,42 +627,55 @@ async function main(options = {}) {
   const attempt = Number(env.GITHUB_RUN_ATTEMPT || "1");
   const workflowRef = env.GITHUB_WORKFLOW_REF || "";
 
-  /** @param {{ allowed: boolean, reason: string, summaryFile: string, includeTelemetryEnv?: boolean }} out */
-  const emitOutputs = ({ allowed, reason, summaryFile, includeTelemetryEnv = false }) => {
-    core.setOutput("routing_learning_explore_allowed", allowed ? "true" : "false");
-    core.setOutput("routing_learning_explore_reason", reason);
-    core.setOutput("routing_learning_summary_file", summaryFile);
-    if (includeTelemetryEnv) {
-      core.exportVariable("GH_AW_ROUTING_LEARNING_MODE", config.mode);
-      core.exportVariable("GH_AW_ROUTING_LEARNING_EXPLORE_REASON", reason);
+  /** @param {{ allowed: boolean, reason: string, summaryFile: string, trusted: boolean }} out */
+  const emitOutputs = ({ allowed, reason, summaryFile, trusted }) => {
+    core.setOutput("adaptive_routing_explore_allowed", allowed ? "true" : "false");
+    core.setOutput("adaptive_routing_explore_reason", reason);
+    core.setOutput("adaptive_routing_summary_file", summaryFile);
+    core.setOutput("adaptive_routing_trusted", trusted ? "true" : "false");
+    if (trusted) {
+      core.exportVariable("GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON", reason);
     }
   };
 
   if (env.GH_AW_ROUTING_ENABLED === "false") {
     removeRegularFile(config.summaryFile);
-    emitOutputs({ allowed: false, reason: "routing_disabled", summaryFile: "" });
-    core.info("Routing learning prepare skipped: model routing was bypassed for this run");
+    emitOutputs({ allowed: false, reason: "routing_disabled", summaryFile: "", trusted: false });
+    core.info("Adaptive routing prepare skipped: model routing was bypassed for this run");
     return;
   }
 
-  let defaultBranch = ctx.payload?.repository?.default_branch || "";
-  if (!defaultBranch) {
-    try {
-      defaultBranch = (await githubClient.rest.repos.get({ owner, repo })).data.default_branch || "";
-    } catch (error) {
-      core.warning(`Could not resolve default branch for routing learning prepare: ${getErrorMessage(error)}`);
-    }
-  }
-  const ref = workflowRef.slice(workflowRef.lastIndexOf("@") + 1);
   const eventName = env.GITHUB_EVENT_NAME || ctx.eventName || "";
-  if (!defaultBranch || ref !== `refs/heads/${defaultBranch}` || !isEligibleRun({ event: eventName, head_branch: defaultBranch }, defaultBranch)) {
-    removeRegularFile(config.summaryFile);
-    emitOutputs({ allowed: false, reason: "ineligible", summaryFile: "" });
-    core.info(`Routing learning prepare skipped: event ${eventName || "unknown"} / ref ${ref || "unknown"} is ineligible for default branch ${defaultBranch || "unknown"}`);
-    return;
+  let defaultBranch = "";
+  if (eventName === "pull_request") {
+    const trust = await verifyPullRequestTrust({ githubClient, ctx, env });
+    if (!trust.trusted) {
+      removeRegularFile(config.summaryFile);
+      emitOutputs({ allowed: false, reason: trust.reason, summaryFile: "", trusted: false });
+      const log = trust.reason === "lockfile_verification_failed" ? core.warning : core.info;
+      log(`Adaptive routing prepare skipped for pull_request: ${trust.detail}`);
+      return;
+    }
+    defaultBranch = trust.defaultBranch;
+  } else {
+    defaultBranch = ctx.payload?.repository?.default_branch || "";
+    if (!defaultBranch) {
+      try {
+        defaultBranch = (await githubClient.rest.repos.get({ owner, repo })).data.default_branch || "";
+      } catch (error) {
+        core.warning(`Could not resolve default branch for adaptive routing prepare: ${getErrorMessage(error)}`);
+      }
+    }
+    if (!isDefaultBranchWorkflowRef(workflowRef, defaultBranch) || !isEligibleRun({ event: eventName, head_branch: defaultBranch }, defaultBranch)) {
+      removeRegularFile(config.summaryFile);
+      emitOutputs({ allowed: false, reason: "ineligible", summaryFile: "", trusted: false });
+      core.info(`Adaptive routing prepare skipped: event ${eventName || "unknown"} / ref ${workflowRefTarget(workflowRef) || "unknown"} is ineligible for default branch ${defaultBranch || "unknown"}`);
+      return;
+    }
   }
 
   const pathCtx = { workflow: config.workflow, runId, attempt, env };
+  // AWF uses a safe, absent path to record missing adaptive evidence without enabling exploration.
   /** @param {string} reason @param {boolean} [allowAbsentPath] */
   const emitOmittedSummary = (reason, allowAbsentPath = true) => {
     removeRegularFile(config.summaryFile);
@@ -706,15 +687,14 @@ async function main(options = {}) {
         if (!fs.existsSync(safePath) && !isSymlink(safePath)) absentPath = safePath;
       }
     }
-    emitOutputs({ allowed: false, reason, summaryFile: absentPath, includeTelemetryEnv: true });
+    emitOutputs({ allowed: false, reason, summaryFile: absentPath, trusted: true });
   };
 
   let stateResult = await readStateFromBranch({ githubClient, owner, repo, branch: config.branch, workflow: config.workflow });
-  if (stateResult.status === "unreadable" || (stateResult.status === "missing" && config.mode === "observe")) {
-    const reason = stateResult.status === "missing" ? "observe" : "state_unreadable";
-    emitOmittedSummary(reason);
-    core.info(
-      `Routing learning prepare: no summary written (mode=${config.mode}, state=${stateResult.sha}, state_read_ms=${stateResult.readMs}, prepare_ms=${Date.now() - startedAt}, reason=${reason}${stateResult.error ? `, detail=${stateResult.error}` : ""})`
+  if (stateResult.status === "unreadable") {
+    emitOmittedSummary("state_unreadable");
+    core.warning(
+      `Adaptive routing prepare: no summary written (state=${stateResult.sha}, state_read_ms=${stateResult.readMs}, prepare_ms=${Date.now() - startedAt}, reason=state_unreadable${stateResult.error ? `, detail=${stateResult.error}` : ""})`
     );
     return;
   }
@@ -724,8 +704,8 @@ async function main(options = {}) {
   /** @type {ReturnType<typeof computeTurns>} */
   let turnResult;
   if (stateResult.status === "missing") {
-    // First live run before the history branch exists: skip listing and revalidation so AWF
-    // receives a bound, non-exploring empty summary in a single REST call.
+    // Before a v3 history exists, skip listing and revalidation so AWF receives a
+    // bound, non-exploring empty v2 summary in a single REST call.
     turnResult = { allowed: false, turn: false, in_flight: 0, reason: "listing_incomplete", used: [] };
   } else {
     const workflowFile = path.posix.basename(workflowRef.slice(0, workflowRef.lastIndexOf("@")));
@@ -738,30 +718,28 @@ async function main(options = {}) {
       runId,
       runNumber,
       attempt,
-      mode: config.mode,
       concurrencyMode: config.concurrencyMode,
       maxRunTimeMinutes: config.maxRunTimeMinutes,
       nowIso,
       state: stateResult.state,
     });
 
-    // Revalidate state.json after listing in live mode so a run that settled between the initial
+    // Revalidate state.json after listing so a run that settled between the initial
     // state read and the run listing cannot be absent from both state and in_flight.
-    if (config.mode === "live") {
-      const recheck = await readStateFromBranch({
-        githubClient,
-        owner,
-        repo,
-        branch: config.branch,
-        workflow: config.workflow,
-        ifNoneMatchSha: stateResult.sha,
-      });
-      if (recheck.status === "unreadable" || recheck.status === "missing") {
-        emitOmittedSummary("state_unreadable");
-        return;
-      }
-      if (recheck.status === "ok") stateResult = recheck;
+    const recheck = await readStateFromBranch({
+      githubClient,
+      owner,
+      repo,
+      branch: config.branch,
+      workflow: config.workflow,
+      ifNoneMatchSha: stateResult.sha,
+    });
+    if (recheck.status === "unreadable" || recheck.status === "missing") {
+      emitOmittedSummary("state_unreadable");
+      core.warning(`Adaptive routing prepare: no summary written (state=${recheck.sha}, state_read_ms=${recheck.readMs}, prepare_ms=${Date.now() - startedAt}, reason=state_unreadable${recheck.error ? `, detail=${recheck.error}` : ""})`);
+      return;
     }
+    if (recheck.status === "ok") stateResult = recheck;
 
     const activeState = stateResult.state;
     turnResult = computeTurns(
@@ -770,7 +748,6 @@ async function main(options = {}) {
         this_run: fetched.thisRun || { run_number: runNumber, run_attempt: attempt, created_at: nowIso },
         concurrency_mode: config.concurrencyMode,
         max_run_time_minutes: config.maxRunTimeMinutes,
-        mode: config.mode,
         last_run: activeState ? activeState.last_run : null,
         default_branch: defaultBranch,
         now: nowIso,
@@ -788,25 +765,25 @@ async function main(options = {}) {
   try {
     summary = buildSummary({
       state: activeState,
-      run: { workflow: config.workflow, run: { id: runId, number: runNumber, attempt }, at: nowIso, generation: config.generation, mode: config.mode, scope: config.scope },
+      run: { workflow: config.workflow, run: { id: runId, number: runNumber, attempt }, at: nowIso, generation: config.generation, scope: config.scope },
       level: config.level,
       explore: { allowed: turnResult.allowed, reason: turnResult.reason, mode: config.concurrencyMode, turn: turnResult.turn, in_flight: turnResult.in_flight },
     });
   } catch (error) {
-    core.warning(`Could not build routing learning summary: ${getErrorMessage(error)}`);
+    core.warning(`Could not build adaptive routing summary: ${getErrorMessage(error)}`);
     emitOmittedSummary("state_unreadable");
     return;
   }
 
   if (summary.pairs.length > SUMMARY_PAIRS || sizeOf(summary) > SUMMARY_BYTES) {
-    core.warning(`Routing learning summary exceeds AWF hard bounds (${summary.pairs.length} pairs, ${sizeOf(summary)} bytes); omitting summary so ordinary routing can proceed`);
+    core.warning(`Adaptive routing summary exceeds AWF hard bounds (${summary.pairs.length} pairs, ${sizeOf(summary)} bytes); omitting summary so ordinary routing can proceed`);
     emitOmittedSummary("summary_too_large");
     return;
   }
 
   const targetSummaryFile = resolveSafeSummaryFile(config.summaryFile, pathCtx);
   if (!targetSummaryFile) {
-    core.warning("Routing learning summary path overlaps an agent-visible mount; omitting summary so ordinary routing can proceed");
+    core.warning("Adaptive routing summary path overlaps an agent-visible mount; omitting summary so ordinary routing can proceed");
     emitOmittedSummary("summary_path_unavailable", false);
     return;
   }
@@ -815,15 +792,15 @@ async function main(options = {}) {
     writeSummaryFileExclusive(targetSummaryFile, `${JSON.stringify(summary)}\n`);
   } catch (error) {
     removeRegularFile(targetSummaryFile);
-    core.warning(`Could not write routing learning summary file: ${getErrorMessage(error)}`);
+    core.warning(`Could not write adaptive routing summary file: ${getErrorMessage(error)}`);
     emitOmittedSummary("summary_write_failed");
     return;
   }
 
-  emitOutputs({ allowed: summary.explore.allowed, reason: summary.explore.reason, summaryFile: targetSummaryFile, includeTelemetryEnv: true });
+  emitOutputs({ allowed: summary.explore.allowed, reason: summary.explore.reason, summaryFile: targetSummaryFile, trusted: true });
   const usedLog = turnResult.used.map(r => `${r.run_number}@${r.created_at}`).join(",");
   core.info(
-    `Routing learning prepare: now=${nowIso} mode=${config.mode} concurrency=${config.concurrencyMode} state_sha=${stateResult.sha} state_read_ms=${stateResult.readMs} prepare_ms=${Date.now() - startedAt} explore_allowed=${summary.explore.allowed} explore_reason=${summary.explore.reason} turn=${summary.explore.turn} in_flight=${summary.explore.in_flight} active_holders=[${countedHolders.join(",")}] runs_used=${turnResult.used.length}${usedLog ? ` [${usedLog}]` : ""}`
+    `Adaptive routing prepare: now=${nowIso} concurrency=${config.concurrencyMode} state_sha=${stateResult.sha} state_read_ms=${stateResult.readMs} prepare_ms=${Date.now() - startedAt} explore_allowed=${summary.explore.allowed} explore_reason=${summary.explore.reason} turn=${summary.explore.turn} in_flight=${summary.explore.in_flight} active_holders=[${countedHolders.join(",")}] runs_used=${turnResult.used.length}${usedLog ? ` [${usedLog}]` : ""}`
   );
 }
 
