@@ -3,8 +3,9 @@
 
 const { loadQueue, maxAttempts, publishRequest } = require("./work_queue_binding.cjs");
 const { readWorkQueuePolicyEnv } = require("./work_queue_policy.cjs");
-const { fifoCompare } = require("./work_queue_scheduler.cjs");
+const { eligibleWork, fifoCompare } = require("./work_queue_scheduler.cjs");
 const { dependencyStatus } = require("./work_queue_graph.cjs");
+const { WORK_QUEUE_BRANCH } = require("./work_queue_store.cjs");
 const { addComment, addLabels, closeIssue, createIssue, getIssue, issueResource, listLabelledOpenIssues, recentComments, repositoryId, setIssueStatus, statusNames, updateIssue, writeBoard, writerId } = require("./work_queue_issue_api.cjs");
 const {
   BOARD_LABEL,
@@ -34,6 +35,50 @@ function message(error) {
 }
 
 /**
+ * Ended attempts per Work: its cancelled Claims in attempt order. A Claim records the attempt it was
+ * reserved for; one restored from a checkpoint that predates that field is older than every Claim
+ * that has it, and is ordered by Actions run IDs: the dispatcher run attempt that reserved it, an
+ * unlaunched Claim before a launched one of the same dispatcher attempt, then the launched run.
+ * Numbers count back from `work.attempts`, so the newest is always right.
+ * @param {any} state
+ * @returns {Map<string, import("./work_queue_issue_messages.cjs").EndedAttempt[]>}
+ */
+function endedAttempts(state) {
+  /** @type {Map<string, Array<{claim: any, dispatch: any}>>} */
+  const groups = new Map();
+  for (const claim of state.claims.values()) {
+    if (claim.state !== "cancelled") continue;
+    const group = groups.get(claim.work_id) ?? [];
+    group.push({ claim, dispatch: state.dispatches.get(claim.dispatch_id) });
+    groups.set(claim.work_id, group);
+  }
+  /** @param {string} a @param {string} b */
+  const compareRun = (a, b) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0);
+  /** @type {Map<string, import("./work_queue_issue_messages.cjs").EndedAttempt[]>} */
+  const ended = new Map();
+  for (const [workId, group] of groups) {
+    group.sort(
+      (left, right) =>
+        (left.claim.attempt ?? 0) - (right.claim.attempt ?? 0) ||
+        compareRun(left.dispatch.reserved_by.run_id, right.dispatch.reserved_by.run_id) ||
+        left.dispatch.reserved_by.run_attempt - right.dispatch.reserved_by.run_attempt ||
+        (left.dispatch.launch ? 1 : 0) - (right.dispatch.launch ? 1 : 0) ||
+        (left.dispatch.launch && right.dispatch.launch ? compareRun(left.dispatch.launch.run_id, right.dispatch.launch.run_id) : 0) ||
+        (left.claim.claim_id < right.claim.claim_id ? -1 : left.claim.claim_id > right.claim.claim_id ? 1 : 0)
+    );
+    const attempts = state.works.get(workId).attempts;
+    ended.set(
+      workId,
+      group.map(({ claim, dispatch }, index) => {
+        const run = dispatch.run ?? (dispatch.launch ? { run_id: dispatch.launch.run_id } : undefined);
+        return { number: attempts - group.length + index + 1, reason: claim.cancellation_reason, ...(claim.cancellation_message === undefined ? {} : { message: claim.cancellation_message }), ...(run ? { run } : {}) };
+      })
+    );
+  }
+  return ended;
+}
+
+/**
  * Best-effort Issue projection of the queue state. Never throws: every failure
  * becomes a warning. Each Issue mutation is followed by its own `tracker_link` commit.
  * Task Issues the projector created are kept as cards of their Work; each issue-mode pool
@@ -57,6 +102,7 @@ async function projectIssues({ githubClient, context, core: coreApi = undefined,
   try {
     const repo = { owner: context.repo.owner, repo: context.repo.repo };
     const repository = `${repo.owner}/${repo.repo}`;
+    const ledgerBranch = branch ?? WORK_QUEUE_BRANCH;
     const workflowName = process.env.GH_AW_WORKFLOW_NAME || context.workflow || process.env.GITHUB_WORKFLOW || "Work queue";
     const queue = { githubClient, context, role: "projector", core: coreApi, ...(branch === undefined ? {} : { branch }) };
     let current = state ?? (await loadQueue({ ...queue, policy })).state;
@@ -185,7 +231,7 @@ async function projectIssues({ githubClient, context, core: coreApi = undefined,
     }
     /** @param {string} pool @param {number | undefined} number */
     const publishBoard = async (pool, number) => {
-      const content = boardContent(current, pool, config, repository);
+      const content = boardContent(current, pool, config, repository, ledgerBranch);
       const board = boards.get(pool);
       if (board && renderedDigest(board.body) === content.digest && board.title === content.title) return;
       const data = await writeBoard(githubClient, repo, { number, title: content.title, view: content.view, tail: [...content.tail, ...workQueueFooter(context)], labels: [config.label, BOARD_LABEL], workflowName });
@@ -202,35 +248,46 @@ async function projectIssues({ githubClient, context, core: coreApi = undefined,
       }
     }
 
-    // Card positions are recomputed whenever a publication replaced the projection.
+    // Card positions (dispatch order) are recomputed whenever a publication replaced the projection.
     /** @type {any} */
     let indexed;
-    /** @type {Map<string, {ordinal: number, total: number}>} */
+    /** @type {Map<string, number>} */
     let positions = new Map();
+    /** @type {Map<string, import("./work_queue_issue_messages.cjs").EndedAttempt[]>} */
+    let ended = new Map();
+    /** Local Issue number of a Work's tracker. @param {any} item */
+    const localIssue = item => (item?.tracker?.kind === "issue" && item.tracker.repository === repository ? String(item.tracker.number) : undefined);
     /** @param {any} work @returns {import("./work_queue_issue_messages.cjs").CardView} */
     const viewOf = work => {
       if (indexed !== current) {
         indexed = current;
         positions = new Map();
-        /** @type {Map<string, any[]>} */
-        const pools = new Map();
-        for (const item of current.works.values()) pools.set(item.pool, [...(pools.get(item.pool) ?? []), item]);
-        for (const members of pools.values()) members.sort(fifoCompare).forEach((item, index) => positions.set(item.work_id, { ordinal: index + 1, total: members.length }));
+        for (const pool of new Set([...current.works.values()].map(item => item.pool))) eligibleWork(current, pool).forEach((item, index) => positions.set(item.work_id, index + 1));
+        ended = endedAttempts(current);
       }
       const claim = work.state === "claimed" ? current.claims.get(work.claim_id) : undefined;
       const dispatch = claim?.state === "open" ? current.dispatches.get(claim.dispatch_id) : undefined;
+      const status = work.state === "available" ? dependencyStatus(current, work) : undefined;
+      const continuation = "continuation:";
       return {
         repository,
+        branch: ledgerBranch,
         board: boards.get(work.pool)?.number,
-        ...(positions.get(work.work_id) ?? { ordinal: 1, total: 1 }),
+        ...(projectPool(work.pool) ? { poolLabel: poolLabel(work.pool) } : {}),
+        position: positions.get(work.work_id),
         maxAttempts: maxAttempts(policy, work.pool),
-        ready: dependencyStatus(current, work).ready,
+        blocker:
+          status && !status.ready
+            ? { reason: status.reason, ...(status.work_id === undefined ? { resource: status.resource, condition: status.condition } : { work_id: status.work_id, issue: localIssue(current.works.get(status.work_id)) }) }
+            : undefined,
+        parentIssue: work.node_key.startsWith(continuation) ? localIssue(current.works.get(work.node_key.slice(continuation.length))) : undefined,
         run: dispatch?.state === "bound" ? dispatch.run : undefined,
         creator: current.workCreators.get(work.work_id),
+        attempts: ended.get(work.work_id),
       };
     };
-    /** @param {any} work */
-    const cardBody = work => [...issueBody(work, viewOf(work), config), ...workQueueFooter(context)];
+    /** @param {any} work @param {import("./work_queue_issue_messages.cjs").CardView} view */
+    const cardBody = (work, view) => [...issueBody(work, view, config), ...workQueueFooter(context)];
     /** Work whose card this run already wrote. @type {Set<string>} */
     const written = new Set();
 
@@ -242,7 +299,8 @@ async function projectIssues({ githubClient, context, core: coreApi = undefined,
           const id = await localRepoId();
           let issue = marked.get(work.work_id);
           if (!issue) {
-            issue = await createIssue(githubClient, repo, { title: issueTitle(work, config), body: cardBody(work), labels: projectPool(work.pool) ? [config.label, poolLabel(work.pool)] : [config.label], workflowName });
+            const view = viewOf(work);
+            issue = await createIssue(githubClient, repo, { title: issueTitle(work, config), body: cardBody(work, view), labels: projectPool(work.pool) ? [config.label, poolLabel(work.pool)] : [config.label], workflowName });
             result.created++;
             written.add(work.work_id);
           }
@@ -258,7 +316,7 @@ async function projectIssues({ githubClient, context, core: coreApi = undefined,
         const dispatch = claim && current.dispatches.get(claim.dispatch_id);
         if (claim?.state !== "open" || claim.tracker_update !== undefined || dispatch?.state !== "bound") return undefined;
         return async () => {
-          const { comment } = await commentOnce(target, commentMarker(work.work_id, `claim-${claim.claim_id}`), claimComment(work, claim, dispatch, repository));
+          const { comment } = await commentOnce(target, commentMarker(work.work_id, `claim-${claim.claim_id}`), claimComment(work, claim, dispatch, repository, maxAttempts(policy, work.pool)));
           await link({ kind: "TrackerUpdate", work_id: work.work_id, update_id: String(comment.id), claim_id: claim.claim_id }, latest => latest.claims.get(claim.claim_id)?.tracker_update === undefined);
         };
       }
@@ -271,7 +329,8 @@ async function projectIssues({ githubClient, context, core: coreApi = undefined,
           /** @type {any} */
           let closed;
           if (card) {
-            closed = await updateIssue(githubClient, repo, target.number, { title: issueTitle(work, config), body: cardBody(work), state: "closed", stateReason: reason, workflowName });
+            const view = viewOf(work);
+            closed = await updateIssue(githubClient, repo, target.number, { title: issueTitle(work, config), body: cardBody(work, view), state: "closed", stateReason: reason, workflowName });
             written.add(work.work_id);
           } else if (issue.state === "open") await closeIssue(githubClient, repo, target.number, reason);
           if (issue.state === "open") result.closed++;
@@ -317,15 +376,16 @@ async function projectIssues({ githubClient, context, core: coreApi = undefined,
       if (budget <= 0) break;
       const issue = cards.get(work.work_id);
       if (!issue || written.has(work.work_id) || (work.state !== "available" && work.state !== "claimed")) continue;
+      const view = viewOf(work);
       const title = issueTitle(work, config);
-      const stale = renderedDigest(issue.body) !== cardDigest(work, viewOf(work), title) || issue.title !== title;
+      const stale = renderedDigest(issue.body) !== cardDigest(work, view, title) || issue.title !== title;
       const moved = Boolean(issue.status) && issue.status.category !== STATUS_CATEGORY[work.state];
       const unlabelled = lacksPoolLabel(issue, work.pool);
       if (!stale && !moved && !unlabelled) continue;
       budget--;
       try {
         let changed = stale;
-        if (stale) await updateIssue(githubClient, repo, issue.number, { title, body: cardBody(work), workflowName });
+        if (stale) await updateIssue(githubClient, repo, issue.number, { title, body: cardBody(work, view), workflowName });
         if (moved && (await syncStatus(issue, work))) changed = true;
         if (unlabelled) {
           await labelCard(issue, work);

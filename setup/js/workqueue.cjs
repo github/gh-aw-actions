@@ -17,8 +17,8 @@ const { controlResult } = require("./work_queue_control_receipts.cjs");
  * @typedef {import("./work_queue_control_receipts.cjs").ControlResult} ControlResult
  * @typedef {{githubClient: any, context: {repo: {owner: string, repo: string}, runId?: unknown, runAttempt?: unknown, payload?: any, ref?: string}, core?: any, branch?: string, policy?: PolicyEnv | null}} QueueTarget
  * @typedef {"available" | "claimed" | "completed" | "cancelled"} TaskState
- * @typedef {{work_id: string, graph_id: string, node_key: string, pool: string, priority: number, fairness_key: string, worker_profile: string, payload: Record<string, unknown>, depends_on: Array<Record<string, unknown>>, state: TaskState, attempts: number, cancellation_reason?: string}} Task
- * @typedef {{payload: Record<string, unknown>, pool?: string, worker_profile?: string, priority?: number, graph_id?: string, node_key?: string, fairness_key?: string, depends_on?: Array<Record<string, unknown>>}} NewTask
+ * @typedef {{work_id: string, graph_id: string, node_key: string, pool: string, priority: number, worker_profile: string, payload: Record<string, unknown>, depends_on: Array<Record<string, unknown>>, state: TaskState, attempts: number, cancellation_reason?: string}} Task
+ * @typedef {{payload: Record<string, unknown>, pool?: string, worker_profile?: string, priority?: number, graph_id?: string, node_key?: string, depends_on?: Array<Record<string, unknown>>}} NewTask
  * @typedef {{sha: string | null, tasks: Task[]}} QueueSnapshot
  * @typedef {{pool: string, parallel: number, retry: number, frequency: string}} DispatcherConfig
  */
@@ -45,13 +45,13 @@ function dependencyResolver(target) {
 }
 
 /**
- * Parse the compiled GH_AW_WORK_QUEUE_DISPATCHER value of a generated dispatcher job.
+ * Parse the compiled GH_AW_WORK_QUEUE_DISPATCHER value of a generated wq-<pool>.yml dispatcher workflow.
  * @param {string | undefined} raw
  * @returns {DispatcherConfig}
  */
 function parseDispatcherConfig(raw) {
   const invalid = /** @param {string} message */ message => queueError("dispatcher_invalid", message);
-  if (typeof raw !== "string" || !raw) throw invalid("GH_AW_WORK_QUEUE_DISPATCHER is missing; recompile the maintenance workflow");
+  if (typeof raw !== "string" || !raw) throw invalid("GH_AW_WORK_QUEUE_DISPATCHER is missing; recompile the workflows");
   /** @type {unknown} */
   let value;
   try {
@@ -89,7 +89,6 @@ async function readTasks(target, filter = {}) {
       node_key: work.node_key,
       pool: work.pool,
       priority: work.priority,
-      fairness_key: work.fairness_key,
       worker_profile: work.worker_profile,
       payload: work.payload,
       depends_on: work.depends_on,
@@ -160,7 +159,7 @@ async function dispatchTasks(target, dispatcher) {
   const maxAttempts = Math.min(pool.max_attempts, dispatcher.retry);
   const effectivePolicy = maxAttempts === pool.max_attempts ? policy : { ...policy, pools: { ...policy.pools, [dispatcher.pool]: { ...pool, max_attempts: maxAttempts } } };
   const budget = Math.min(dispatcher.parallel, MAX_TICK_CLAIMS);
-  // Every compiled worker is launchable from the generated dispatcher job.
+  // Every compiled worker is launchable from the generated dispatcher workflow.
   const config = { workflows: policy.workers, work_queue_workflows: policy.workers, workflow_files: Object.fromEntries(policy.workers.map(worker => [worker, ".lock.yml"])) };
   const receipt = await dispatchQueueIntent({
     githubClient: target.githubClient,
@@ -179,7 +178,7 @@ async function dispatchTasks(target, dispatcher) {
 }
 
 /**
- * Entry point of a generated work_queue_dispatch_<pool> maintenance job.
+ * Entry point of a generated wq-<pool>.yml dispatcher workflow.
  * A thrown queue error fails the step; a failed launch returned its Work to the pool.
  * @param {{core?: any, githubClient?: any, context?: any, branch?: string, policy?: PolicyEnv | null, dispatcher?: DispatcherConfig}} [options]
  * @returns {Promise<ControlResult>}

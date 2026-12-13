@@ -3,6 +3,7 @@
 const { iterateJsonl, readJsonlFile, readJsonlFileEvents } = require("./jsonl_helpers.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { ERR_SYSTEM } = require("./error_codes.cjs");
+const { PROTECTED_MODEL_ROUTING_LOG_PATHS, PROTECTED_RECEIPT_PATHS, TOKEN_USAGE_ARTIFACT_PATHS } = require("./routing_firewall_paths.cjs");
 
 const ROUTING_STATUSES = new Set(["selected", "pending", "failed", "rejected", "unavailable"]);
 const ROUTING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "off"]);
@@ -13,9 +14,8 @@ const ROUTING_TASK_TYPES = new Set(["explain", "plan", "fix", "refactor", "chore
 const ROUTING_SCOPES = new Set(["local", "multi_file", "subsystem", "cross_system", "unknown"]);
 const ROUTING_COMPLEXITIES = new Set(["trivial", "easy", "medium", "hard", "expert", "unknown"]);
 const ROUTING_OBSERVATION_SKIP_REASONS = new Set(["cancelled", "infrastructure", "rate_limited", "pair_mismatch", "unknown_evidence"]);
-const ROUTING_LEARNING_MODES = new Set(["observe", "live"]);
-const ROUTING_LEARNING_ROLES = new Set(["observe", "serve", "test", "probe", "ordinary"]);
-const ROUTING_LEARNING_REASONS = new Set([
+const ADAPTIVE_ROUTING_ROLES = new Set(["serve", "test", "probe", "ordinary"]);
+const ADAPTIVE_ROUTING_REASONS = new Set([
   "summary_missing",
   "invalid_evidence",
   "selection_rejected",
@@ -31,9 +31,8 @@ const ROUTING_LEARNING_REASONS = new Set([
   "probe_due",
   "challenger_hopeful_clears_need",
 ]);
-const ROUTING_LEARNING_EXPLORE_REASONS = new Set([
+const ADAPTIVE_ROUTING_EXPLORE_REASONS = new Set([
   "clear",
-  "observe",
   "rerun",
   "earlier_run_unsaved",
   "stale_run",
@@ -49,13 +48,6 @@ const ROUTING_LEARNING_EXPLORE_REASONS = new Set([
   "summary_too_large",
   "summary_write_failed",
 ]);
-// Same candidates as ai_credits_context.cjs; these files ship in the agent artifact.
-const TOKEN_USAGE_LOG_PATHS = ["sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl", "sandbox/firewall-audit-logs/api-proxy-logs/token-usage.jsonl", "sandbox/firewall/audit/api-proxy-logs/token-usage.jsonl"];
-// AWF writes routing-learning selection receipts to adaptive-selection.jsonl inside
-// its masked logs/audit directories; legacy firewall-audit-logs is agent-writable and excluded.
-const PROTECTED_RECEIPT_PATHS = ["sandbox/firewall/logs/api-proxy-logs/adaptive-selection.jsonl", "sandbox/firewall/audit/api-proxy-logs/adaptive-selection.jsonl"];
-const PROTECTED_MODEL_ROUTING_LOG_PATHS = ["sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl", "sandbox/firewall/audit/api-proxy-logs/model-routing.jsonl"];
-
 /** @typedef {{ status: string, mode: string, router_version: string, failure_code?: string, objective: string, task_type: string, scope: string, complexity: string, degraded?: boolean, classifier_aic?: number, deviated_requests?: number, selection_source?: string, fallback_reason?: string }} ModelRoutingSummary */
 
 /** @param {unknown} value @returns {string} */
@@ -236,7 +228,7 @@ function firewallLogRoots(ghAwDir, env = process.env) {
 function readAgentTokenUsageModels(ghAwDir) {
   const fs = require("fs");
   const path = require("path");
-  const logPath = TOKEN_USAGE_LOG_PATHS.map(relativePath => path.join(ghAwDir, relativePath)).find(candidate => fs.existsSync(candidate));
+  const logPath = TOKEN_USAGE_ARTIFACT_PATHS.map(relativePath => path.join(ghAwDir, relativePath)).find(candidate => fs.existsSync(candidate));
   if (!logPath) return null;
   const models = [];
   try {
@@ -438,49 +430,46 @@ function resolveRoutingSelectionProvenance({ ghAwDir = process.env.GH_AW_TMP_DIR
 }
 
 /**
- * Resolve bounded routing-learning telemetry for the agent job's conclusion OTLP span.
+ * Resolve bounded adaptive routing telemetry for the agent job's conclusion OTLP span.
  * Reads ONLY AWF-protected proxy logs (never agent-writable aw_session.jsonl or
  * sandbox/firewall-audit-logs) across GH_AW_TMP_DIR and ARC/DinD RUNNER_TEMP/gh-aw.
  *
  * @param {{ ghAwDir?: string, env?: Record<string, string | undefined> }} [options]
- * @returns {{ mode?: string, role?: string, reason?: string, selection_differs?: boolean, explore_reason?: string } | null}
+ * @returns {{ role?: string, reason?: string, selection_differs?: boolean, explore_reason: string } | null}
  */
-function resolveRoutingLearningTelemetry({ ghAwDir = process.env.GH_AW_TMP_DIR || "/tmp/gh-aw", env = process.env } = {}) {
-  const exploreReason = firstAllowed(ROUTING_LEARNING_EXPLORE_REASONS, env.GH_AW_ROUTING_LEARNING_EXPLORE_REASON);
-  const envMode = firstAllowed(ROUTING_LEARNING_MODES, env.GH_AW_ROUTING_LEARNING_MODE);
-  if (!envMode && !exploreReason) return null;
+function resolveAdaptiveRoutingTelemetry({ ghAwDir = process.env.GH_AW_TMP_DIR || "/tmp/gh-aw", env = process.env } = {}) {
+  const exploreReason = firstAllowed(ADAPTIVE_ROUTING_EXPLORE_REASONS, env.GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON);
+  if (!exploreReason) return null;
 
-  /** @type {{ mode?: string, role?: string, reason?: string, selection_differs?: boolean, explore_reason?: string }} */
-  const out = exploreReason ? { explore_reason: exploreReason } : {};
+  const out = { explore_reason: exploreReason };
   const receipt = readFirewallProxyRecords(ghAwDir, PROTECTED_RECEIPT_PATHS, r => r && typeof r === "object" && !Array.isArray(r) && r.event === "adaptive_selection", env).at(-1);
   const rawRunId = String(env.GITHUB_RUN_ID || "").trim();
   const expectedAttempt = Number(env.GITHUB_RUN_ATTEMPT || 1);
-  const role = firstAllowed(ROUTING_LEARNING_ROLES, receipt?.role);
+  const role = firstAllowed(ADAPTIVE_ROUTING_ROLES, receipt?.role);
+  if (!receipt || !role || !/^[1-9]\d*$/.test(rawRunId) || String(receipt.run?.id || "") !== rawRunId || !Number.isInteger(expectedAttempt) || expectedAttempt < 1 || Number(receipt.run?.attempt) !== expectedAttempt) {
+    return out;
+  }
 
-  if (receipt && role && /^[1-9]\d*$/.test(rawRunId) && String(receipt.run?.id || "") === rawRunId && Number.isInteger(expectedAttempt) && expectedAttempt >= 1 && Number(receipt.run?.attempt) === expectedAttempt) {
-    const mode = firstAllowed(ROUTING_LEARNING_MODES, receipt.mode);
-    const reason = firstAllowed(ROUTING_LEARNING_REASONS, receipt.reason);
+  const reason = firstAllowed(ADAPTIVE_ROUTING_REASONS, receipt.reason);
+  // AWF's v2 receipt retains the wire mode, even though the span no longer reports it.
+  if (receipt.mode === "live") {
     const proxySelection = readFirewallProxyRecords(ghAwDir, PROTECTED_MODEL_ROUTING_LOG_PATHS, isModelRoutingRecord, env)
       .filter(record => record.stage === "selection")
       .at(-1);
     const selectedPair = selectionPairFromRecord(proxySelection);
-    const bound = selectedPair !== "" && receipt.selected === selectedPair && mode !== "" && ((mode === "live" && role !== "observe") || (mode === "observe" && (role === "observe" || role === "ordinary")));
-    if (bound) {
-      out.mode = mode;
-      out.role = role;
-      if (reason) out.reason = reason;
-      if (mode === "live" && typeof receipt.selected === "string" && typeof receipt.ordinary === "string") {
-        out.selection_differs = receipt.selected !== receipt.ordinary;
-      } else if (mode === "observe" && role === "observe" && typeof receipt.would === "string" && receipt.would && typeof receipt.ordinary === "string") {
-        out.selection_differs = receipt.would !== receipt.ordinary;
-      }
-    } else if (role === "ordinary" && (reason === "summary_missing" || reason === "invalid_evidence")) {
-      out.role = role;
-      out.reason = reason;
+    if (selectedPair && receipt.selected === selectedPair) {
+      return {
+        ...out,
+        role,
+        ...(reason ? { reason } : {}),
+        ...(typeof receipt.ordinary === "string" ? { selection_differs: selectedPair !== receipt.ordinary } : {}),
+      };
     }
   }
-
-  return Object.keys(out).length > 0 ? out : null;
+  if ((receipt.mode === "live" || receipt.mode == null) && role === "ordinary" && (reason === "summary_missing" || reason === "invalid_evidence")) {
+    return { ...out, role, reason };
+  }
+  return out;
 }
 
 /**
@@ -687,11 +676,12 @@ function recordFallbackModelFromUsage(content, env = process.env, infoPath = `${
 
 module.exports = {
   validateModelIdentifier,
+  isModelRoutingRecord,
   getFallbackModel,
   recordFallbackModelFromUsage,
   recordModelRouting,
   getModelRouting,
-  resolveRoutingLearningTelemetry,
+  resolveAdaptiveRoutingTelemetry,
   resolveRoutingSelectionProvenance,
   resolveModelRoutingSummary,
   resolveRoutingObservation,

@@ -1,11 +1,16 @@
 import type {
   AgentExecutionData,
   AssistantRefusalData,
+  ContextCoverageData,
+  ContextInferenceData,
   DetectionResultData,
   EventMetadata,
+  HistoryRetrievalData,
   JsonValue,
   MessageData,
   SessionCount,
+  SessionCompactionEndData,
+  SessionCompactionStartData,
   SessionEvent,
   SessionEventDataMap,
   SessionFileFormatData,
@@ -189,6 +194,8 @@ export interface ModelRoutingData {
   schema?: JsonValue;
   stage?: JsonValue;
   purpose?: JsonValue;
+  /** Host-staged sub-agent role name on protected `subagent_selection` records. */
+  role?: string;
   attempt?: JsonValue;
   classifier_model?: JsonValue;
   classifier_attempts?: JsonValue;
@@ -208,6 +215,8 @@ export interface ModelRoutingData {
   selected_effort?: JsonValue;
   selectedModel?: JsonValue;
   selectedEffort?: JsonValue;
+  /** Selected reasoning effort on protected `subagent_selection` records, or null when omitted. */
+  effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
   wireModel?: JsonValue;
   endpoint?: JsonValue;
   router?: JsonValue;
@@ -238,36 +247,52 @@ export interface ModelRoutingData {
   errorType?: string;
   /** Whether a failed request was rejected by the upstream provider or by AWF; absent means unknown. */
   errorSource?: "upstream" | "awf";
-  /** Whether AWF selected the model via the router or the fallback walk; absent on older AWF releases. */
-  selectionSource?: "router" | "fallback";
+  /** Whether AWF selected the model via the router or fallback (`router`/`fallback` for main-agent selection; `router`/`tier_fallback` for `subagent_selection`); absent on older AWF releases. */
+  selectionSource?: "router" | "fallback" | "tier_fallback";
   /** Routing failure code that triggered fallback, or null on a router pick; absent on older AWF releases. */
   fallbackReason?: string | null;
   /** Coding tier chosen by the fallback walk, or null on a router pick; absent on older AWF releases. */
   fallbackTier?: "standard" | "premium" | "unclassified" | "lightweight" | "none" | null;
+  /** Per-request model recovery metadata recorded by AWF when fallback switched the request away from the requested model. */
+  modelFallback?: RequestModelFallback;
 }
 
-/** Measured or estimated per-pair credits recorded in a routing-learning selection receipt. */
-export interface FirewallRoutingLearningCost {
+/** Per-request model recovery metadata recorded by AWF on firewall.model_routing and firewall.token_usage events. */
+export interface RequestModelFallback {
+  /** @pattern ^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$ */
+  model?: string;
+  /** @pattern ^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$ */
+  fromModel?: string;
+  /** @pattern ^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$ */
+  requestedModel?: string;
+  /** @pattern ^[A-Za-z0-9_.:-]{1,64}$ */
+  provider?: string;
+  /** @pattern ^[A-Za-z0-9_.:-]{1,64}$ */
+  reason?: string;
+}
+
+/** Measured or estimated per-pair credits recorded in an adaptive routing selection receipt. */
+export interface FirewallAdaptiveRoutingCost {
   credits: number;
   basis: "measured" | "estimated";
 }
 
-/** Incumbent transition recorded in a routing-learning selection receipt. */
-export interface FirewallRoutingLearningIncumbent {
+/** Incumbent transition recorded in an adaptive routing selection receipt. */
+export interface FirewallAdaptiveRoutingIncumbent {
   before: string | null;
   after: string | null;
 }
 
-/** Concurrency turn, in-flight count, and challenger capacity recorded in a routing-learning receipt. */
-export interface FirewallRoutingLearningConcurrency {
+/** Concurrency turn, in-flight count, and challenger capacity recorded in an adaptive routing receipt. */
+export interface FirewallAdaptiveRoutingConcurrency {
   turn: boolean;
   /** @asType integer */
   in_flight: number;
   capacity: number | null;
 }
 
-/** Routing-learning selection receipt written by the AWF host before the primary starts. */
-export interface FirewallRoutingLearningData {
+/** Adaptive routing selection receipt written by the AWF host before the primary starts. */
+export interface FirewallAdaptiveRoutingData {
   /** @asType integer */
   v?: number;
   workflow?: string;
@@ -284,10 +309,23 @@ export interface FirewallRoutingLearningData {
   selected?: string;
   ordinary?: string;
   would?: string | null;
-  incumbent?: FirewallRoutingLearningIncumbent | null;
-  costs?: Record<string, FirewallRoutingLearningCost>;
-  concurrency?: FirewallRoutingLearningConcurrency | null;
+  incumbent?: FirewallAdaptiveRoutingIncumbent | null;
+  costs?: Record<string, FirewallAdaptiveRoutingCost>;
+  concurrency?: FirewallAdaptiveRoutingConcurrency | null;
   reason?: string;
+}
+
+/** Host-owned AWF agent runtime termination outcome from protected `api-proxy-logs/agent-runtime/host-outcome.json`. */
+export interface FirewallAgentRuntimeOutcomeData {
+  schemaVersion: 1;
+  /** @pattern ^[A-Za-z0-9._:-]{1,128}$ */
+  invocationId: string;
+  outcome: "exited" | "timed_out" | "cancelled";
+  /** @asType integer @minimum 0 @maximum 255 */
+  exitCode: number;
+  /** @exclusiveMinimum 0 */
+  agentTimeoutMinutes?: number;
+  recordedAt: string;
 }
 
 /** Proxy-written upstream error response, projected without bodies, headers or messages. */
@@ -399,12 +437,12 @@ export interface ModelResolutionSuccessData {
   provider: string | null;
   status: "resolved" | "exact";
   cause: null;
-  /** Selected reasoning effort for tier-fallback resolution (null when omitted-effort is selected); absent on legacy records. */
+  /** Selected reasoning effort for automatic model selection (null when omitted-effort is selected); absent on legacy records. */
   effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
-  /** Coding tier chosen by tier-fallback resolution; absent on legacy records. */
+  /** Coding tier chosen by automatic model selection; absent on legacy records. */
   tier?: "standard" | "premium" | "unclassified" | "lightweight" | "none" | null;
-  /** Non-routed model selection source (for example tier_fallback); absent on legacy records. */
-  selection_source?: "tier_fallback" | null;
+  /** Automatic model selection source (`tier_fallback` or `router`); absent on legacy records. */
+  selection_source?: "tier_fallback" | "router" | null;
 }
 
 export interface ModelResolutionFailureData {
@@ -419,8 +457,8 @@ export interface ModelResolutionFailureData {
   effort?: null;
   /** Omitted or null on failed resolution records. */
   tier?: null;
-  /** Non-routed model selection source (for example tier_fallback); absent on legacy records. */
-  selection_source?: "tier_fallback" | null;
+  /** Automatic model selection source (`tier_fallback` or `router`); absent on legacy records. */
+  selection_source?: "tier_fallback" | "router" | null;
 }
 
 export type ModelResolutionData = ModelResolutionSuccessData | ModelResolutionFailureData;
@@ -496,6 +534,7 @@ export interface McpObservationData {
   status?: JsonValue;
   httpStatus?: number;
   retryHint?: string;
+  integrityBelowMinimum?: true;
   reason?: JsonValue;
   error?: JsonValue;
 }
@@ -537,6 +576,8 @@ export interface UsageReportData extends UnifiedSessionContextData {
   durationMs?: JsonValue;
   steering?: SteeringNotice;
   steeringDelivery?: SteeringDelivery;
+  /** Per-request model recovery metadata recorded by AWF when fallback switched the request away from the requested model. */
+  modelFallback?: RequestModelFallback;
   usage?: UnifiedSessionUsage | null;
 }
 
@@ -648,11 +689,18 @@ export interface GraderData {
 
 export interface GraderManifestData {
   version?: JsonValue;
-  graders?: GraderData[];
+  graders?: (GraderData & { research?: { reference: string; section: string; relationship: string } })[];
   customGraders?: string[];
 }
 
+export interface GraderEvidence {
+  mode: "observed";
+  interpretation: "lower-bound" | "sample-statistic";
+  sampleSize: SessionCount;
+}
+
 export interface GraderMeasurementData extends GraderData {
+  evidence?: GraderEvidence;
   implementation?: {
     id?: JsonValue;
     version?: JsonValue;
@@ -737,7 +785,8 @@ export type HarnessFailureClass =
   | "server_error"
   | "unsupported_model_tools"
   | "invalid_request"
-  | "startup_error";
+  | "startup_error"
+  | "agent_time_limit_exceeded";
 
 /** @asType integer */
 export type HarnessRetryExitCode = number;
@@ -871,6 +920,7 @@ export interface ModelSelectionData {
 
 export interface WorkflowInfoData {
   engineId?: JsonValue;
+  systemPromptMode?: "eager" | "lazy";
   /** Compiled Copilot harness; absent means unknown, never inferred from engineId. */
   engineHarness?: "copilot-cli" | "copilot-sdk";
   /** Configured engine version from aw_info.agent_version, not an observed installed version. */
@@ -878,6 +928,8 @@ export interface WorkflowInfoData {
   cliVersion?: JsonValue;
   awfVersion?: JsonValue;
   mcpgVersion?: JsonValue;
+  cacheMemory?: true;
+  subagentModels?: { name: string; model?: string }[];
   model?: JsonValue;
   requestedModel?: JsonValue;
   fallbackModel?: JsonValue;
@@ -994,6 +1046,19 @@ export interface RuntimeContainerData {
   evidenceIntegrity?: "unverified";
 }
 
+export interface McpInventoryData {
+  runId: string;
+  runAttempt: string;
+  servers: {
+    name: string;
+    availability: "available" | "unavailable";
+    version?: string;
+    endpoint?: string;
+    toolListComplete?: boolean;
+    tools?: string[];
+  }[];
+}
+
 export interface SkillInventoryData {
   skills: { name: string; source: string; scope: string; digest: string; purpose?: string }[];
 }
@@ -1048,8 +1113,106 @@ export interface CollectionData {
   absentComponents: string[];
 }
 
+/** @pattern ^p1:[a-f0-9]{64}(?![\s\S]) */
+export type StructuralDiffPathId = string;
+/** @pattern ^s1:[a-f0-9]{64}(?![\s\S]) */
+export type StructuralDiffFingerprint = string;
+export type StructuralDiffOperation = "added" | "deleted" | "modified";
+export type StructuralDiffFeature = "symbols" | "semanticTokens" | "selectionRanges" | "references";
+
+/** @pattern ^[a-f0-9]{64}(?![\s\S]) */
+export type StructuralDiffSHA256 = string;
+
+export interface StructuralDiffCrossRunFingerprint {
+  version: 1;
+  sha256: StructuralDiffSHA256;
+}
+
+export interface StructuralDiffEdit {
+  op: StructuralDiffOperation;
+  fp: StructuralDiffFingerprint;
+  /** @maxItems 4 @uniqueItems true */
+  ev: StructuralDiffFeature[];
+  xfp?: StructuralDiffCrossRunFingerprint;
+}
+
+export interface StructuralDiffObservationData {
+  pathId: StructuralDiffPathId;
+  op: StructuralDiffOperation;
+  mode: "structural" | "mixed" | "textual" | "unavailable";
+  fp: StructuralDiffFingerprint | null;
+  /** @maxItems 16 */
+  edits: StructuralDiffEdit[];
+  omitted: SessionCount;
+}
+
+export interface StructuralDiffGroupData {
+  fp: StructuralDiffFingerprint;
+  op: StructuralDiffOperation;
+  /** @minimum 2 @maximum 384 @multipleOf 1 */
+  n: number;
+  /** @minItems 2 @maxItems 64 @uniqueItems true */
+  pathIds: StructuralDiffPathId[];
+}
+
+export interface StructuralDiffFeatureCounts {
+  available: SessionCount;
+  partial: SessionCount;
+  unsupported: SessionCount;
+  missing: SessionCount;
+}
+
+export interface StructuralDiffSummary {
+  inputFiles: SessionCount;
+  structuralFiles: SessionCount;
+  mixedFiles: SessionCount;
+  textualFiles: SessionCount;
+  unavailableFiles: SessionCount;
+  unchangedFiles: SessionCount;
+  skippedFiles: SessionCount;
+  groups: SessionCount;
+  omittedGroups: SessionCount;
+}
+
+export type StructuralDiffCoverageData =
+  | {
+      version: 1;
+      status: "complete" | "partial" | "unavailable";
+      /** Describes the evidence sources, not an attestation of agent edits. */
+      provenance: { source: "agent-worktree-snapshots"; analysis: "isolated-lsp"; attested: false };
+      summary: StructuralDiffSummary;
+      coverage: Record<StructuralDiffFeature, StructuralDiffFeatureCounts>;
+      capture?: { skippedFiles: SessionCount };
+    }
+  | {
+      version: 1;
+      status: "unavailable";
+      reason: "download_unavailable" | "missing_artifact" | "invalid_artifact" | "redacted";
+    };
+
 /** Known essential payloads. Unknown native extensions remain open. */
+export interface SessionCheckpointData {
+  algorithm: "sha256";
+  /** @pattern ^[0-9a-f]{64}$(?![\s\S]) */
+  digest: string;
+  eventCount: SessionCount;
+  version: 1;
+}
+
+/** Opaque native checkpoint observation retained from the Agy transcript. */
+export type AgyCheckpointData = Record<string, JsonValue>;
+
 export interface UnifiedSessionEventDataMap {
+  "session.checkpoint": SessionCheckpointData;
+  "agy.checkpoint": AgyCheckpointData;
+  "sdiff.observation": StructuralDiffObservationData;
+  "sdiff.group": StructuralDiffGroupData;
+  "sdiff.coverage": StructuralDiffCoverageData;
+  "context.coverage": ContextCoverageData;
+  "context.inference": ContextInferenceData;
+  "history.retrieval": HistoryRetrievalData;
+  "session.compaction_start": SessionCompactionStartData;
+  "session.compaction_end": SessionCompactionEndData;
   "durable.restore": DurableRestoreData;
   "durable.session": DurableStartupData;
   "workflow.job_result": WorkflowJobResultData;
@@ -1064,8 +1227,8 @@ export interface UnifiedSessionEventDataMap {
   "skill.context_delivered_ref": { interactionId?: JsonValue; source?: JsonValue; contentId?: JsonValue };
   "session.format": SessionFileFormatData;
   "agent.execution": AgentExecutionData;
-  "session.init": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData;
-  "session.start": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData;
+  "session.init": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData & { availableTools?: string[] };
+  "session.start": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData & { availableTools?: string[] };
   "session.error": {
     error?: JsonValue;
     message?: JsonValue;
@@ -1125,7 +1288,9 @@ export interface UnifiedSessionEventDataMap {
     /** Observed native usage, not an additive accounting contribution. */
     usageSnapshot?: JsonValue;
   };
-  "tool.execution_start": Pick<ToolExecutionStartData, "toolCallId" | "stepIndex" | "toolName" | "input" | "inputTruncated" | "command" | "mcpServerName"> & Pick<UnifiedMessageData, "messageId" | "model"> & UnifiedSessionContextData;
+  "tool.execution_start": Pick<ToolExecutionStartData, "toolCallId" | "stepIndex" | "toolName" | "input" | "inputTruncated" | "command" | "mcpServerName" | "contextActionKind" | "conversationId"> &
+    Pick<UnifiedMessageData, "messageId" | "model"> &
+    UnifiedSessionContextData;
   "tool.execution_update": Pick<ToolExecutionStartData, "toolCallId" | "stepIndex" | "toolName" | "input" | "mcpServerName"> &
     Pick<UnifiedMessageData, "messageId" | "model"> & {
       output?: JsonValue;
@@ -1163,6 +1328,8 @@ export interface UnifiedSessionEventDataMap {
     | "taskType"
     | "workflowName"
     | "workflowRunId"
+    | "contextActionKind"
+    | "conversationId"
   > &
     Pick<UnifiedMessageData, "messageId" | "model"> &
     UnifiedSessionContextData;
@@ -1180,11 +1347,14 @@ export interface UnifiedSessionEventDataMap {
   "mcp.tool_call": McpObservationData;
   "mcp.event": RuntimeObservationData & { serverName?: JsonValue };
   "mcp.configuration": McpConfigurationData;
+  "mcp.inventory": McpInventoryData;
   "runtime.container": RuntimeContainerData;
   "firewall.http_access": FirewallAccessData;
   "firewall.token_usage": UsageReportData;
   "firewall.model_routing": ModelRoutingData;
-  "firewall.routing_learning": FirewallRoutingLearningData;
+  "firewall.adaptive_routing": FirewallAdaptiveRoutingData;
+  "firewall.routing_learning": FirewallAdaptiveRoutingData;
+  "firewall.agent_runtime_outcome": FirewallAgentRuntimeOutcomeData;
   "firewall.upstream_error": FirewallUpstreamErrorData;
   "model_routing.outcome": ModelRoutingOutcomeData;
   "model_endpoint.mismatch": ModelEndpointMismatchData;

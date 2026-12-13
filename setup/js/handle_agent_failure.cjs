@@ -51,9 +51,10 @@ const { isAgentExecutionEvent } = require("./agent_execution.cjs");
 const { FIREWALL_AUTH_PROVIDER_HOSTS } = require("./provider_auth.cjs");
 const { collectUnifiedSession, isModelEndpointMismatchData } = require("./unified_session.cjs");
 const { validateSessionFileHeader } = require("./unified_session_render.cjs");
+const { createEventLookups, isRecord } = require("./grader_session.cjs");
 const { isTaskCompleteRegistrationIssue, hasAgentTerminalReasonCompleted, shouldIgnoreTaskCompleteRegistrationReports } = require("./load_agent_output.cjs");
 const { ROUTING_JUDGE_IDS } = require("./evals_constants.cjs");
-const { holdNotice, routingJudgeAnswers, selectionReceipt } = require("./push_routing_history.cjs");
+const { routingJudgeAnswers } = require("./routing_evidence.cjs");
 const fs = require("fs");
 const https = require("https");
 const path = require("path");
@@ -219,6 +220,7 @@ function renderPromptTemplate(templateName, context = {}) {
  * @returns {Promise<{number: number, html_url: string, head_sha: string, mergeable: boolean | null, mergeable_state: string, updated_at: string} | null>} PR info or null if not found
  */
 async function findPullRequestForCurrentBranch() {
+  if (process.env.GH_AW_ISSUE_ONLY === "true") return null;
   try {
     const { owner, repo } = context.repo;
     const currentBranch = getFailureReportBranch();
@@ -395,6 +397,26 @@ function getAgentSessionPath(agentOutputFile = process.env.GH_AW_AGENT_OUTPUT) {
   return agentOutputFile ? path.join(path.dirname(agentOutputFile), "agent-session.jsonl") : "/tmp/gh-aw/agent-session.jsonl";
 }
 
+/** @param {any[]} events @returns {ReportBlock[]} */
+function buildGatewayIntegritySummary(events) {
+  const countLimit = 1000;
+  let count = 0;
+  const responses = events.filter(event => event?.type === "mcp.rpc.response" && isRecord(event.data) && isRecord(event.provenance));
+  const lookups = createEventLookups(responses);
+  for (const event of lookups.eventsOfSource("mcp", "agent", new Set(["mcp-logs/rpc-messages.jsonl"]))) {
+    if (event.data.integrityBelowMinimum === true) {
+      if (++count === countLimit) break;
+    }
+  }
+  if (!count) return [];
+
+  const quantity = count === countLimit ? `at least ${countLimit}` : String(count);
+  return [
+    { type: "heading", level: 3, children: [nodes.text("Gateway integrity denials")], agentTainted: false },
+    nodes.paragraph([nodes.text(`Recorded ${quantity} gateway ${count === 1 ? "denial" : "denials"} for content below the minimum integrity threshold. This does not establish why the task was incomplete.`)]),
+  ];
+}
+
 /** Read diagnostic evidence only from the collector's unified session, never raw logs. */
 function readUnifiedFailureEvents() {
   const root = process.env.GH_AW_AGENT_OUTPUT ? path.dirname(process.env.GH_AW_AGENT_OUTPUT) : "/tmp/gh-aw";
@@ -526,18 +548,13 @@ const ROUTING_JUDGE_FAILURE_NOTES = Object.freeze({
   NO: "The routing judge thinks this failure came from the model, not the workflow.",
 });
 
-/** @param {unknown[]} events @param {string} workflowID @param {string} [agentConclusion] @returns {ReportBlock[]} */
-function buildAdaptiveRoutingContext(events, workflowID, agentConclusion = "") {
-  /** @type {ReportBlock[]} */
-  const children = [];
-  const notice = holdNotice(selectionReceipt(events), workflowID);
-  if (notice) children.push(notice);
-  if (agentConclusion === "failure") {
-    const answer = routingJudgeAnswers(events).get(ROUTING_ENVIRONMENT_ID);
-    const sentence = answer && Object.hasOwn(ROUTING_JUDGE_FAILURE_NOTES, answer) ? ROUTING_JUDGE_FAILURE_NOTES[answer] : "";
-    if (sentence) children.push({ type: "paragraph", children: [{ type: "text", value: sentence, agentTainted: false }], agentTainted: false });
-  }
-  return children.length ? [{ type: "alert", kind: "NOTE", children, agentTainted: false }] : [];
+/** @param {unknown[]} events @param {string} [agentConclusion] @returns {ReportBlock[]} */
+function buildAdaptiveRoutingContext(events, agentConclusion = "") {
+  if (agentConclusion !== "failure") return [];
+  const answer = routingJudgeAnswers(events).get(ROUTING_ENVIRONMENT_ID);
+  const sentence = answer && Object.hasOwn(ROUTING_JUDGE_FAILURE_NOTES, answer) ? ROUTING_JUDGE_FAILURE_NOTES[answer] : "";
+  if (!sentence) return [];
+  return [{ type: "alert", kind: "NOTE", children: [{ type: "paragraph", children: [{ type: "text", value: sentence, agentTainted: false }], agentTainted: false }], agentTainted: false }];
 }
 
 /**
@@ -4424,7 +4441,7 @@ async function isInvalidatedPRMergeCheckout() {
   try {
     core.debug(`Checking PR #${prNumber} for merge-ref checkout invalidation`);
     const { owner, repo } = context.repo;
-    const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+    const { data: pr } = process.env.GH_AW_ISSUE_ONLY === "true" ? await github.rest.issues.get({ owner, repo, issue_number: prNumber }) : await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
     if (pr.state !== "closed" || !pr.closed_at) {
       core.debug("PR merge-ref invalidation not confirmed: PR is not closed with a closure timestamp");
       return false;
@@ -4477,6 +4494,7 @@ async function isInvalidatedPRMergeCheckout() {
 }
 
 async function isDeletedPRHeadDuringRun() {
+  if (process.env.GH_AW_ISSUE_ONLY === "true") return false;
   const eventPR = context.payload?.pull_request;
   const number = eventPR?.number;
   const head = eventPR?.head;
@@ -5039,12 +5057,15 @@ async function main() {
     });
     const approvedIncompleteReasons = agentOutputResult.success && !failureDiagnostics.secretRedactionFailed && detectionApproved ? incompleteReasons : [];
     const reportIncompleteContext = [...incompleteSignal, ...approvedIncompleteReasons, ...incompleteEvidence];
-    if (hasReportedIncomplete && reportIncompleteContext.length > 0 && !failureDiagnostics.secretRedactionFailed) {
-      try {
-        const summary = renderSizedReport({ type: "report", title: "Incomplete result", children: reportIncompleteContext, agentTainted: false }).body;
-        await core.summary.addRaw(redactStepSummaryContent(summary)).write();
-      } catch (error) {
-        core.warning(`Failed to write incomplete-result summary: ${getErrorMessage(error)}`);
+    if (hasReportedIncomplete && !failureDiagnostics.secretRedactionFailed) {
+      const summaryContext = [...reportIncompleteContext, ...buildGatewayIntegritySummary(unifiedFailureEvents)];
+      if (summaryContext.length > 0) {
+        try {
+          const summary = renderSizedReport({ type: "report", title: "Incomplete result", children: summaryContext, agentTainted: false }).body;
+          await core.summary.addRaw(redactStepSummaryContent(summary)).write();
+        } catch (error) {
+          core.warning(`Failed to write incomplete-result summary: ${getErrorMessage(error)}`);
+        }
       }
     }
 
@@ -5257,7 +5278,7 @@ async function main() {
     }
 
     const agentOutputItems = reportItems;
-    const adaptiveRoutingContext = buildAdaptiveRoutingContext(unifiedFailureEvents, workflowID, agentConclusion);
+    const adaptiveRoutingContext = buildAdaptiveRoutingContext(unifiedFailureEvents, agentConclusion);
     const needsFailureDiagnostics =
       failureCategories.includes("agent_failure") ||
       failureCategories.includes("engine_driver_failure") ||

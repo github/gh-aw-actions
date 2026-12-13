@@ -11,7 +11,7 @@ const { observationRefreshBudget } = require("./work_queue_limits.cjs");
 const { cloneState, openClaim } = require("./work_queue_replay.cjs");
 const { fifoCompare, planDispatch } = require("./work_queue_scheduler.cjs");
 const { loadQueue, publishRequest, releaseOperations } = require("./work_queue_binding.cjs");
-const { normalizeDispatchParameters, normalizeSubmitParameters, readStagedIntentBatch, validatePreparedPlanIntentBatch } = require("./work_queue_intents.cjs");
+const { normalizeDispatchParameters, normalizeSubmitParameters, readStagedIntentBatch, validatePreparedPlanIntentBatch, workerSubmitAllowed } = require("./work_queue_intents.cjs");
 const { launchFailureReason, launchedRunEvidence, postQueueDispatch } = require("./work_queue_native.cjs");
 const { dependencyKey, resolveDependencies, resolveExternalEdges } = require("./work_queue_dependency_resolver.cjs");
 const { DEFAULT_INTENT_PATH } = require("./work_queue_mcp_server.cjs");
@@ -58,7 +58,7 @@ function workerParent(state, runtime, context) {
   return state.works.get(claim.work_id);
 }
 
-/** Worker child submissions default graph, pool, priority, fairness and profile to the parent Work. */
+/** Worker child submissions default graph, pool, priority and profile to the parent Work. */
 function inheritWorkerSubmission(state, runtime, context, parameters) {
   if (runtime.role !== "worker") return parameters;
   const parent = workerParent(state, runtime, context);
@@ -72,7 +72,6 @@ function inheritWorkerSubmission(state, runtime, context, parameters) {
         graph_id: node.graph_id ?? parent.graph_id,
         pool,
         priority: node.priority ?? parent.priority,
-        fairness_key: node.fairness_key ?? parent.fairness_key,
         ...(node.worker_profile === undefined && pool === parent.pool ? { worker_profile: parent.worker_profile } : {}),
       };
     }),
@@ -114,6 +113,10 @@ async function resolveAdmissionResources(options, works) {
   return works;
 }
 
+function requireSubmitAllowed(runtime) {
+  if (runtime.role === "worker" && !workerSubmitAllowed()) throw queueError("work_queue_worker_submit_disabled", "tools.work-queue.allow-submit is false for this worker");
+}
+
 /**
  * Commit staged Work. Existing Work IDs are idempotent no-ops; the pool's pending
  * Work (available or claimed) may not exceed the policy env pending_limit.
@@ -121,6 +124,7 @@ async function resolveAdmissionResources(options, works) {
  * @returns {Promise<ControlReceipt & {request_id: string, status: "committed"}>}
  */
 async function submitIntent(options, runtime, intent) {
+  requireSubmitAllowed(runtime);
   const policy = requirePolicy(options);
   const latest = await loadQueue({ ...queueTarget(options, runtime.role), policy });
   const works = await resolveAdmissionResources(options, normalizeSubmitParameters(inheritWorkerSubmission(latest.state, runtime, options.context, intent.parameters), policy));
@@ -272,7 +276,7 @@ async function dispatchQueueIntent(options) {
   const eligible = Object.keys(profiles).length;
   if (!eligible) throw queueError("work_queue_worker_not_allowlisted", `pool ${normalized.pool} has no worker profile in this dispatcher's dispatch-workflow allowlist`);
   log.debug("dispatch.profiles.allowlisted", { profiles: eligible, excluded: policy.workers.length - eligible });
-  const parameters = { ...normalized, concurrency: pool.concurrency, per_account_limit: pool.per_account_limit, profiles };
+  const parameters = { ...normalized, concurrency: pool.concurrency, profiles };
   const receiptBase = intentId === undefined ? {} : { intent_id: intentId };
   if (staged(options)) return { ...receiptBase, status: "committed", dispatches: 0, launches: [] };
   const latest = await loadQueue({ ...queueTarget(options, "dispatcher"), policy });
@@ -345,8 +349,10 @@ async function processParsedWorkQueueIntents(options, intents, errors) {
         const receipt = await dispatchQueueIntent({ ...options, remainingDispatches: remaining, message: { intent_id: intent.intent_id, ...intent.parameters } });
         remaining -= receipt.dispatches ?? 0;
         receipts.push(receipt);
-      } else if (staged(options)) receipts.push({ intent_id: intent.intent_id, status: "committed" });
-      else receipts.push(await submitIntent(options, runtime, intent));
+      } else if (staged(options)) {
+        requireSubmitAllowed(runtime);
+        receipts.push({ intent_id: intent.intent_id, status: "committed" });
+      } else receipts.push(await submitIntent(options, runtime, intent));
       committed ||= !staged(options);
     } catch (error) {
       log.failure("intent.process.blocked", error, true);

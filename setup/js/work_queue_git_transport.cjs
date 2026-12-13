@@ -1,13 +1,13 @@
 // @ts-check
 "use strict";
 
-const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { queueError } = require("./work_queue_codec.cjs");
 const { buildGitAuthEnv } = require("./git_auth_env.cjs");
 const { createQueueGitObjectReader } = require("./work_queue_git_objects.cjs");
+const { execGitFileSync } = require("./git_helpers.cjs");
 
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 /** @type {WeakMap<object, Map<string, ReturnType<typeof createGitLedgerClient>>>} */
@@ -89,9 +89,10 @@ function createGitLedgerClient({ githubClient, owner, repo, branch, remote }) {
   /** @param {string[]} args @param {string | Buffer | undefined} [input] */
   function git(args, input = undefined, env = baseEnv) {
     try {
-      return execFileSync("git", [...gitArgs, ...args], {
+      return execGitFileSync([...gitArgs, ...args], {
         env,
         input,
+        encoding: null,
         maxBuffer: 81 * 1024 * 1024,
         timeout: 120000,
         stdio: ["pipe", "pipe", "pipe"],
@@ -220,7 +221,29 @@ function createGitLedgerClient({ githubClient, owner, repo, branch, remote }) {
     return { data: {} };
   }
 
+  function claimRefMatches(ref, expected, branchPrefix) {
+    return (
+      !!defaultBranch &&
+      ref !== `refs/heads/${defaultBranch}` &&
+      ref !== `refs/heads/${branch}` &&
+      typeof branchPrefix === "string" &&
+      /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(branchPrefix) &&
+      ref.startsWith(`refs/heads/${branchPrefix}/claims/`) &&
+      /^[a-f0-9]{64}$/.test(ref.slice(`refs/heads/${branchPrefix}/claims/`.length)) &&
+      OID.test(expected) &&
+      advertised.get(ref) === expected
+    );
+  }
+
   const client = {
+    claimRefMatches,
+    async pruneClaimRef(ref, expected, branchPrefix) {
+      if (!claimRefMatches(ref, expected, branchPrefix)) return false;
+      // The advertisement is only a prefilter: lease the deletion against the original receipt.
+      await push(ref, "", expected);
+      advertised.delete(ref);
+      return true;
+    },
     rest: {
       repos: {
         get: async () => {

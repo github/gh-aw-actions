@@ -37,11 +37,13 @@ const os = require("os");
 const path = require("path");
 const { renderLogToStdout } = require("./render_log_to_stdout.cjs");
 const { lstatGuard, writeGuardedFile } = require("./symlink_guard.cjs");
+const { normalizeMCPInventory } = require("./unified_session_payload.cjs");
+const { writeSessionArtifact } = require("./session_artifact.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { ERR_SAFE_OUTPUTS_GATEWAY_CONFIG } = require("./error_codes.cjs");
 const { getSetupTimeoutMs } = require("./child_process_timeouts.cjs");
 const { applyGatewayRuntimeTimeouts } = require("./tool_timeouts.cjs");
-const { fetchMCPToolsResult } = require("./mount_mcp_as_cli.cjs");
+const { fetchMCPToolsResult, TOOLS_EMPTY_MAX_RETRIES, TOOLS_EMPTY_RETRY_DELAY_MS } = require("./mount_mcp_as_cli.cjs");
 const { writeMcpConfiguration } = require("./mcp_configuration.cjs");
 const { PROXY_ENV_NAMES, STEP_NAME_START_MCP_GATEWAY } = require("./constants.cjs");
 const { redactCliProxyDiagnostics } = require("./redact_cli_proxy_diagnostics.cjs");
@@ -272,7 +274,7 @@ function resolveGatewayHealthRetryConfig(env = process.env) {
  * @param {string | undefined} agentId
  * @param {ReturnType<typeof resolveGatewayHealthRetryConfig>} retryConfig
  * @param {number} [startupStartMs]
- * @returns {Promise<void>}
+ * @returns {Promise<Awaited<ReturnType<typeof fetchMCPToolsResult>> | undefined>}
  */
 async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryConfig, startupStartMs = nowMs()) {
   const servers = config.mcpServers;
@@ -293,6 +295,7 @@ async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryCo
   let permanentFailure = false;
   let insufficientBudget = false;
   let lastProbe = "shared startup deadline exceeded";
+  let registered;
   core.info("Waiting for MCP gateway safeoutputs tool registration...");
   try {
     await retryGatewayStartup(
@@ -319,6 +322,7 @@ async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryCo
           throw codedError("safeoutputs tools/list has no registered tools");
         }
         if (nowMs() < deadline) {
+          registered = result;
           core.info(`MCP gateway safeoutputs is ready with ${result.tools.length} tool(s) after ${attempts} attempt(s)`);
         }
       },
@@ -341,6 +345,114 @@ async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryCo
       { nonRetryable: permanentFailure }
     );
     throw readinessError;
+  }
+  return registered;
+}
+
+/**
+ * Reports confirmed backend startup errors without treating intentionally empty
+ * tool lists or backends that are still initializing as failures.
+ *
+ * @param {string[]} emptyServers
+ * @param {string} healthBody
+ * @param {typeof import("@actions/core")} actionsCore
+ * @param {string | undefined} summaryPath
+ */
+function reportBackendStartupErrors(emptyServers, healthBody, actionsCore, summaryPath) {
+  let health;
+  try {
+    health = JSON.parse(healthBody);
+  } catch {
+    return;
+  }
+  const failed = [...new Set(emptyServers)].filter(name => /^[A-Za-z0-9_-]{1,100}$/.test(name) && health?.servers?.[name]?.status === "error");
+  if (!failed.length) return;
+
+  for (const name of failed) {
+    actionsCore.error(`MCP server '${name}' is unhealthy and exposed no tools. Check its startup logs in the MCP gateway artifact.`);
+  }
+  if (summaryPath) {
+    try {
+      fs.appendFileSync(summaryPath, `\n### MCP server startup errors\n\n${failed.map(name => `- \`${name}\` is unhealthy and exposed no tools. See the MCP gateway logs.`).join("\n")}\n`);
+    } catch {
+      actionsCore.warning("Could not write MCP server startup errors to the step summary");
+    }
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} config
+ * @param {string | undefined} port
+ * @param {string | undefined} agentId
+ * @param {string} logDir
+ * @param {Awaited<ReturnType<typeof fetchMCPToolsResult>> | undefined} safeOutputs
+ */
+async function recordGatewayInventory(config, port, agentId, logDir, safeOutputs) {
+  const runId = process.env.GITHUB_RUN_ID || "";
+  const runAttempt = process.env.GITHUB_RUN_ATTEMPT || "";
+  if (!/^[1-9]\d*$/.test(runId) || !/^[1-9]\d*$/.test(runAttempt) || !port || !/^\d+$/.test(port) || !agentId) return;
+  if (!config.mcpServers || typeof config.mcpServers !== "object") return;
+  const names = Object.keys(config.mcpServers)
+    .filter(name => /^[A-Za-z0-9_-]{1,100}$/.test(name))
+    .sort();
+  const safeServer = ["safeoutputs", "safe-outputs"].find(name => names.includes(name));
+  const retryCore = { ...core, warning: () => {} };
+  const recheckDeadline = nowMs() + TOOLS_EMPTY_MAX_RETRIES * TOOLS_EMPTY_RETRY_DELAY_MS;
+  try {
+    const servers = await Promise.all(
+      names.map(async name => {
+        const endpoint = `http://localhost:${port}/mcp/${name}`;
+        let result = name === safeServer && safeOutputs ? safeOutputs : await fetchMCPToolsResult(endpoint, agentId, core, 1000);
+        for (let attempt = 0; attempt < TOOLS_EMPTY_MAX_RETRIES && !result.tools.length && (result.emptyWasSuccessful || result.retryable); attempt++) {
+          await sleep(TOOLS_EMPTY_RETRY_DELAY_MS);
+          result = await fetchMCPToolsResult(endpoint, agentId, retryCore, 1000);
+        }
+        return {
+          name,
+          availability: result.emptyWasSuccessful ? "available" : "unavailable",
+          ...(result.emptyWasSuccessful ? { version: result.version, endpoint: `urn:gh-aw:mcp-gateway:${name}`, toolListComplete: result.complete === true, tools: result.tools.map(tool => tool?.name) } : {}),
+        };
+      })
+    );
+    try {
+      const evidence = normalizeMCPInventory({ runId, runAttempt, servers });
+      if (!evidence) throw new Error(`${ERR_SYSTEM}: Invalid MCP inventory`);
+      writeSessionArtifact(path.join(logDir, "runtime-inventory.json"), [{ type: "mcp.inventory", data: { ...evidence } }]);
+    } catch {
+      core.warning("Gateway tool availability evidence is unavailable");
+    }
+    const emptyServers = servers.filter(server => !server.tools?.length).map(server => server.name);
+    if (emptyServers.length) {
+      const readHealth = () => httpGet(`http://localhost:${port}/health`, 1000).catch(() => undefined);
+      let health = await readHealth();
+      let unresolved = true;
+      if (health?.statusCode === 200 || health?.statusCode === 503) {
+        try {
+          const parsed = JSON.parse(health.body);
+          unresolved = emptyServers.some(name => parsed?.servers?.[name]?.status !== "error");
+        } catch {
+          core.debug("Could not parse MCP gateway health response");
+        }
+      }
+      const remainingMs = recheckDeadline - nowMs();
+      if (unresolved && remainingMs > 0) {
+        await sleep(remainingMs);
+        const finalHealth = await readHealth();
+        if (finalHealth?.statusCode === 200 || finalHealth?.statusCode === 503) {
+          try {
+            JSON.parse(finalHealth.body);
+            health = finalHealth;
+          } catch {
+            core.debug("Could not parse final MCP gateway health response");
+          }
+        }
+      }
+      if (health?.statusCode === 200 || health?.statusCode === 503) {
+        reportBackendStartupErrors(emptyServers, health.body, core, process.env.GITHUB_STEP_SUMMARY);
+      }
+    }
+  } catch {
+    core.warning("Gateway tool availability evidence is unavailable");
   }
 }
 
@@ -1152,7 +1264,7 @@ async function main() {
   const healthRetryConfig = resolveGatewayHealthRetryConfig();
   const gatewayStartupStartedAt = nowMs();
   const startupDeadline = gatewayStartupStartedAt + healthRetryConfig.backendStartupTimeoutMs + MCP_GATEWAY_HEALTH_REGISTRATION_MARGIN_MS;
-  const { gatewayPid, stderrPath } = await startGatewayWithRetry(async sharedStartupDeadline => {
+  const { gatewayPid, stderrPath, safeOutputs } = await startGatewayWithRetry(async sharedStartupDeadline => {
     clearGatewayStartupMarker(gatewayStartupMarker);
 
     // Clean up any stale gateway container from a previous run on this runner.
@@ -1319,11 +1431,12 @@ async function main() {
       core.info("Health response body: (empty)");
     }
 
+    let safeOutputs;
     if (succeeded) {
       printTiming(healthCheckStart, "Health check wait");
       const safeOutputsReadinessStart = nowMs();
       try {
-        await waitForSafeOutputsReadiness(configObj, gatewayPort, agentId, healthRetryConfig, gatewayStartupStartedAt);
+        safeOutputs = await waitForSafeOutputsReadiness(configObj, gatewayPort, agentId, healthRetryConfig, gatewayStartupStartedAt);
       } finally {
         printTiming(safeOutputsReadinessStart, "Safe outputs readiness wait");
       }
@@ -1410,8 +1523,9 @@ async function main() {
       }
       throw codedError("Gateway did not write output configuration");
     }
-    return { gatewayPid, stderrPath };
+    return { gatewayPid, stderrPath, safeOutputs };
   });
+  await recordGatewayInventory(configObj, gatewayPort, agentId, logDir, safeOutputs);
 
   // Restrict permissions
   try {
@@ -1731,6 +1845,7 @@ module.exports = {
   resolveCopilotConfigPaths,
   validateGatewayAgentIdentifiers,
   waitForSafeOutputsReadiness,
+  reportBackendStartupErrors,
   retryGatewayStartup,
   startGatewayWithRetry,
   httpGet,
