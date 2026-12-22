@@ -158,7 +158,6 @@ const ALLOWED_EXPRESSIONS = [
   "github.event.check_suite.number",
   "github.event.workflow_job.run_id",
   "github.event.workflow_run.number",
-  "github.event.workflow_run.name",
   "github.event.label.id",
   "github.event.milestone.id",
   "github.event.organization.id",
@@ -1060,25 +1059,23 @@ async function processRuntimeImport(filepathOrUrl, optional, workspaceDir, start
   }
   // Decode compiler metadata before evaluating author expressions. Scalars are
   // transformed separately so evaluated values cannot alter keys or structure.
-  const preserveInlineSkillDescriptions = (process.env.GH_AW_ENGINE_ID || "").toLowerCase() === "pi";
-  const transformAuthor = (/** @type {(text: string) => string} */ transform) => transformMarkdownContent(content, transform, preserveInlineSkillDescriptions ? "stage" : undefined);
-  content = transformAuthor(removeXMLComments);
+  content = transformMarkdownContent(content, text => removeXMLComments(text));
 
   // Raw placeholders are literal; only explicit author expressions select bindings.
-  content = transformAuthor(text => text.replace(/\$\{GH_AW_(?:ENV|SECRETS|VARS|EXPR)_[A-Z0-9_]+\}|__GH_AW_(?:ENV|SECRETS|VARS|EXPR)_[A-Z0-9_]+__/g, value => protectValue(value)));
-  content = transformAuthor(text => bindAuthorExpressions(text, authorExpressions, process.env, protectValue));
+  content = transformMarkdownContent(content, text => text.replace(/\$\{GH_AW_(?:ENV|SECRETS|VARS|EXPR)_[A-Z0-9_]+\}|__GH_AW_(?:ENV|SECRETS|VARS|EXPR)_[A-Z0-9_]+__/g, value => protectValue(value)));
+  content = transformMarkdownContent(content, text => bindAuthorExpressions(text, authorExpressions, process.env, protectValue));
 
   // Wrap expressions in template conditionals
   // This handles {{#if expression}} where expression is not already wrapped in ${{ }}
-  content = transformAuthor(wrapExpressionsInTemplateConditionals);
+  content = transformMarkdownContent(content, text => wrapExpressionsInTemplateConditionals(text));
 
   // Extract and replace GitHub expressions in template conditionals with placeholders
   // This transforms {{#if ${{ expression }} }} to {{#if __GH_AW_PLACEHOLDER__ }}
-  content = transformAuthor(extractAndReplacePlaceholders);
+  content = transformMarkdownContent(content, text => extractAndReplacePlaceholders(text));
 
   // Process GitHub Actions expressions (validate and render safe ones)
   if (hasGitHubActionsMacros(content)) {
-    content = transformAuthor(text => processExpressions(text, `File ${filepath}`, protectValue));
+    content = transformMarkdownContent(content, text => processExpressions(text, `File ${filepath}`, protectValue));
   }
 
   // Close any unterminated "## skill:"/"## agent:" block so this import

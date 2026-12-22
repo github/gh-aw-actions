@@ -1,789 +1,382 @@
 // @ts-check
 "use strict";
 
-// Work graph: Work validation, admission and dependency status. Mirrors
-// pkg/workqueue/protocol/graph.go.
+const { canonical, canonicalBytes, closed, digest, identity, integer, queueError, utf8Compare, validString } = require("./work_queue_codec.cjs");
+const { ASSIGNMENT_BYTES, EFFECTS_BYTES, GRAPH_NODES, MAX_PENDING_WORK, PAYLOAD_BYTES, PREDECESSORS, boundedBytes } = require("./work_queue_limits.cjs");
+const { decimal } = require("./work_queue_policy.cjs");
+const { expectedGitHubHost } = require("./work_queue_host.cjs");
 
-const { LIMITS, ENUMS, fields } = require("./work_queue_schema.cjs");
-const { queueError, canonical, canonicalGeneric, canonicalValue, genericValue, decodeStrict, marshalJSON, nodeId, sortedKeys, utf8Length } = require("./work_queue_codec.cjs");
-const { REPOSITORY_PATTERN, closed, decimal, identity, integer, plainObject, boundedBytes, has, isBlank, decodeInto } = require("./work_queue_validate.cjs");
-const { expectedResourceHost } = require("./work_queue_host.cjs");
+const WORK_REQUIRED = ["kind", "work_id", "graph_id", "node_key", "pool", "priority", "fairness_key", "worker_profile", "payload", "depends_on"];
+const WORK_OPTIONAL = ["subject", "tracker", "replacement_of", "continuation"];
+const RESOURCE_FIELDS = ["kind", "host", "repository", "repository_id", "resource_id", "number"];
+const ISSUE_CONDITIONS = ["completed", "closed", "approved"];
+const CONTINUATION_FIELDS = ["route", "message", "remaining"];
+const CONTINUATION_ROUTES = ["workqueue", "issue"];
+// A continuation message is bounded remaining-work context, never a payload extension.
+const CONTINUATION_MESSAGE_BYTES = 16384;
+const CONTINUATION_REMAINING_MAX = 15;
+// A steering message is one maintainer instruction, rejected rather than truncated.
+const STEER_MESSAGE_BYTES = 1024;
+const STEER_MESSAGES = 8;
+// JavaScript `\s`; pkg/workqueue mirrors this exact set.
+const BLANK = /^\s*$/u;
 
-/**
- * @typedef {import("./work_queue_projection.cjs").Projection} Projection
- * @typedef {import("./work_queue_projection.cjs").WireRecord} WireRecord
- */
+function nodeId(graph_id, node_key) {
+  return digest({ graph_id, node_key });
+}
 
-const WORK_SHAPE = fields("WorkDefinition");
-const resourceShape = fields("Resource");
-const workEdgeShape = fields("WorkEdge");
-const externalEdgeShape = fields("ExternalEdge");
-const continuationShape = fields("WorkContinuation");
-const steeringShape = fields("WorkSteering");
-const replacementShape = fields("Replacement");
-
-/**
- * Identifies an external dependency gate independently of repository renames.
- * @param {WireRecord} resource
- * @param {string} condition
- * @returns {string}
- */
 function gateKey(resource, condition) {
-  return marshalJSON({ host: resource.host, repository_id: resource.repository_id, resource_id: resource.resource_id, kind: resource.kind, condition });
+  return canonical({ host: resource.host, repository_id: resource.repository_id, resource_id: resource.resource_id, kind: resource.kind, condition });
 }
 
-/**
- * @param {WireRecord} resource
- * @returns {string}
- */
 function issueKey(resource) {
-  return marshalJSON([resource.host, resource.repository_id, resource.resource_id]);
+  return canonical([resource.host, resource.repository_id, resource.resource_id]);
+}
+
+function validateResource(resource) {
+  closed(resource, RESOURCE_FIELDS, [], "resource", "resource_invalid");
+  if (!["issue", "pull_request"].includes(resource.kind)) throw queueError("resource_invalid", "resource kind must be Issue or Pull Request");
+  for (const field of ["host", "repository"]) identity(resource[field], field);
+  if (resource.host !== expectedGitHubHost() || !/^[^/\s]+\/[^/\s]+$/.test(resource.repository)) throw queueError("resource_unauthorized", "resource host/repository must be the configured GitHub server and owner/name");
+  for (const field of ["repository_id", "resource_id", "number"]) decimal(resource[field], field, "resource_invalid");
+  return resource;
 }
 
 /**
- * @param {string} kind
- * @returns {readonly string[]}
+ * A Work tracker: an Issue (resource rules) or a Projects v2 draft card, whose
+ * `resource_id` is the item node ID and `number` the project number. A node ID is
+ * never all digits, so Issue and item trackers share one `issueKey` space.
  */
-function conditionsFor(kind) {
-  return kind === "issue" ? ENUMS.IssueCondition : ENUMS.PullRequestCondition;
+function validateTracker(tracker) {
+  closed(tracker, RESOURCE_FIELDS, [], "tracker", "resource_invalid");
+  if (tracker.kind === "issue") return validateResource(tracker);
+  if (tracker.kind !== "project_item") throw queueError("resource_invalid", "tracker must be an Issue or a project item");
+  for (const field of ["host", "repository"]) identity(tracker[field], field);
+  if (tracker.host !== expectedGitHubHost() || !/^[^/\s]+\/[^/\s]+$/.test(tracker.repository)) throw queueError("resource_unauthorized", "resource host/repository must be the configured GitHub server and owner/name");
+  for (const field of ["repository_id", "number"]) decimal(tracker[field], field, "resource_invalid");
+  const id = tracker.resource_id;
+  if (typeof id !== "string" || !id || Buffer.byteLength(validString(id), "utf8") > 256 || /[\x00-\x1f\x7f]/.test(id)) throw queueError("resource_invalid", "invalid resource_id");
+  if (/^[0-9]+$/.test(id)) throw queueError("resource_invalid", "a project item tracker is identified by its node ID");
+  return tracker;
 }
 
-/**
- * Validates a generic Issue or Pull Request coordinate and returns its typed form.
- * @param {unknown} value
- * @returns {WireRecord}
- */
-function validateResourceValue(value) {
-  const resource = closed(value, resourceShape.required, resourceShape.optional, "resource", "resource_invalid");
-  const kind = resource.kind;
-  if (kind !== "issue" && kind !== "pull_request") {
-    throw queueError("resource_invalid", "resource kind must be Issue or Pull Request");
+function validateDependency(dependency) {
+  if (dependency?.kind === "work") {
+    closed(dependency, ["kind", "work_id"], [], "Work edge", "dependency_invalid");
+    identity(dependency.work_id, "predecessor Work");
+    return;
   }
-  const coordinates = resourceCoordinates(resource);
-  const resourceId = decimal(resource.resource_id, "resource_id", "resource_invalid");
-  const number = decimal(resource.number, "number", "resource_invalid");
-  return { kind, host: coordinates.host, repository: coordinates.repository, repository_id: coordinates.repository_id, resource_id: resourceId, number };
-}
-
-/**
- * Validates a resource's host, repository and repository_id.
- * @param {WireRecord} resource
- * @returns {{host: string, repository: string, repository_id: string}}
- */
-function resourceCoordinates(resource) {
-  const host = identity(resource.host, "host");
-  const repository = identity(resource.repository, "repository");
-  const expected = expectedResourceHost();
-  if (host !== expected || !REPOSITORY_PATTERN.test(repository)) {
-    throw queueError("resource_unauthorized", "resource host/repository must be normalized GitHub coordinates");
-  }
-  const repositoryId = decimal(resource.repository_id, "repository_id", "resource_invalid");
-  return { host, repository, repository_id: repositoryId };
-}
-
-/**
- * Validates a Work tracker: an Issue, or a project item identified by its
- * ProjectV2Item node ID and its project number.
- * @param {unknown} value
- * @returns {WireRecord}
- */
-function validateTrackerValue(value) {
-  const resource = closed(value, resourceShape.required, resourceShape.optional, "tracker", "resource_invalid");
-  if (resource.kind === "issue") {
-    return validateResourceValue(value);
-  }
-  if (resource.kind !== "project_item") {
-    throw queueError("resource_invalid", "tracker must be an Issue or a project item");
-  }
-  const coordinates = resourceCoordinates(resource);
-  const resourceId = resource.resource_id;
-  if (typeof resourceId !== "string" || resourceId === "" || utf8Length(resourceId) > 256 || /[\x00-\x1f\x7f]/.test(resourceId)) {
-    throw queueError("resource_invalid", "invalid resource_id");
-  }
-  if (/^[0-9]*$/.test(resourceId)) {
-    throw queueError("resource_invalid", "a project item tracker is identified by its node ID");
-  }
-  const number = decimal(resource.number, "number", "resource_invalid");
-  return { kind: "project_item", host: coordinates.host, repository: coordinates.repository, repository_id: coordinates.repository_id, resource_id: resourceId, number };
-}
-
-/**
- * Validates one predecessor edge and returns its edge key.
- * @param {unknown} value
- * @returns {string}
- */
-function validateDependencyValue(value) {
-  if (plainObject(value) && value.kind === "work") {
-    closed(value, workEdgeShape.required, workEdgeShape.optional, "Work edge", "dependency_invalid");
-    return `work:${identity(value.work_id, "predecessor Work")}`;
-  }
-  const dependency = closed(value, externalEdgeShape.required, externalEdgeShape.optional, "external edge", "dependency_invalid");
-  const resource = validateResourceValue(dependency.resource);
-  const condition = dependency.condition;
-  if (dependency.kind !== resource.kind || typeof condition !== "string" || !conditionsFor(resource.kind).includes(condition)) {
+  closed(dependency, ["kind", "resource", "condition"], [], "external edge", "dependency_invalid");
+  validateResource(dependency.resource);
+  if (dependency.kind !== dependency.resource.kind || !(dependency.kind === "issue" ? ISSUE_CONDITIONS : ["merged"]).includes(dependency.condition)) {
     throw queueError("dependency_invalid", "typed external condition does not match resource");
   }
-  return `gate:${gateKey(resource, condition)}`;
 }
 
-/**
- * @param {WireRecord} dependency
- * @returns {string}
- */
+function approvalEdge(dependency) {
+  return dependency.kind === "issue" && dependency.condition === "approved";
+}
+
+/** The approval gate of an issue-routed continuation (its only `approved` edge). */
+function approvalGate(work) {
+  return work.continuation?.route === "issue" ? work.depends_on.find(approvalEdge) : undefined;
+}
+
+/** Structural validation of the optional Work `continuation` member. */
+function validateContinuation(continuation) {
+  closed(continuation, CONTINUATION_FIELDS, [], "continuation", "request_invalid");
+  if (!CONTINUATION_ROUTES.includes(continuation.route)) throw queueError("request_invalid", `continuation route must be one of ${CONTINUATION_ROUTES.join(", ")}`);
+  validString(continuation.message);
+  if (BLANK.test(continuation.message)) throw queueError("request_invalid", "continuation message must be nonblank");
+  if (Buffer.byteLength(continuation.message, "utf8") > CONTINUATION_MESSAGE_BYTES) throw queueError("resource_limit", `continuation message exceeds ${CONTINUATION_MESSAGE_BYTES} UTF-8 bytes`);
+  if (!Number.isSafeInteger(continuation.remaining) || continuation.remaining < 0 || continuation.remaining > CONTINUATION_REMAINING_MAX)
+    throw queueError("request_invalid", `continuation remaining must be an integer 0..${CONTINUATION_REMAINING_MAX}`);
+  if (continuation.route === "issue" && continuation.remaining !== 0) throw queueError("request_invalid", "an issue-routed continuation carries no automatic budget");
+  return continuation;
+}
+
+/** Validation of one WorkSteer message: nonblank and bounded in canonical bytes. */
+function validateSteerMessage(message) {
+  validString(message);
+  if (BLANK.test(message)) throw queueError("request_invalid", "steer message must be nonblank");
+  boundedBytes(message, STEER_MESSAGE_BYTES, "steer message");
+  return message;
+}
+
+/** Structural validation of a Work's recorded `steering` list. */
+function validateSteering(entries) {
+  if (!Array.isArray(entries) || entries.length < 1 || entries.length > STEER_MESSAGES) throw queueError("checkpoint_invalid", `checkpoint Work steering must hold 1..${STEER_MESSAGES} messages`);
+  const seen = new Set();
+  for (const entry of entries) {
+    closed(entry, ["comment_id", "message"], [], "checkpoint Work steering", "checkpoint_invalid");
+    identity(entry.comment_id, "comment_id");
+    validateSteerMessage(entry.message);
+    if (seen.has(entry.comment_id)) throw queueError("checkpoint_invalid", "checkpoint Work steering repeats a comment");
+    seen.add(entry.comment_id);
+  }
+  return entries;
+}
+
 function edgeKey(dependency) {
-  if (dependency.kind === "work") {
-    return `work:${dependency.work_id || ""}`;
-  }
-  return `gate:${gateKey(dependency.resource, dependency.condition || "")}`;
+  return dependency.kind === "work" ? `work:${dependency.work_id}` : `gate:${gateKey(dependency.resource, dependency.condition)}`;
 }
 
-/**
- * The structural validation of one Work operation.
- * @param {unknown} value
- * @returns {WireRecord}
- */
-function validateWorkValue(value) {
-  const node = closed(value, WORK_SHAPE.required, WORK_SHAPE.optional, "Work", "request_invalid");
-  if (node.kind !== "Work") {
-    throw queueError("request_invalid", "graph admission requires Work operations");
-  }
-  /** @type {Record<string, string>} */
-  const identities = {};
-  for (const field of ["work_id", "graph_id", "node_key", "pool", "worker_profile"]) {
-    identities[field] = identity(node[field], field);
-  }
-  const workId = identities.work_id;
-  if (workId !== nodeId(identities.graph_id, identities.node_key)) {
-    throw queueError("work_identity_invalid", "Work identity must bind graph_id/node_key");
-  }
+/** Structural validation of one Work operation; admission against state is validateGraphAdmission. */
+function validateWork(node) {
+  closed(node, WORK_REQUIRED, WORK_OPTIONAL, "Work", "request_invalid");
+  if (node.kind !== "Work") throw queueError("request_invalid", "graph admission requires Work operations");
+  for (const field of ["work_id", "graph_id", "node_key", "pool", "worker_profile"]) identity(node[field], field);
+  if (node.work_id !== nodeId(node.graph_id, node.node_key)) throw queueError("work_identity_invalid", "Work identity must bind graph_id/node_key");
   integer(node.priority, 1, 5, "priority");
-  if (!plainObject(node.payload)) {
-    throw queueError("work_invalid", "payload must be a JSON object");
+  identity(node.fairness_key, "fairness key", true, 128);
+  if (!node.payload || typeof node.payload !== "object" || Array.isArray(node.payload)) throw queueError("work_invalid", "payload must be a JSON object");
+  boundedBytes(node.payload, PAYLOAD_BYTES, "Work payload");
+  const continuation = Object.hasOwn(node, "continuation") ? validateContinuation(node.continuation) : undefined;
+  // The continuation travels with the payload and shares its budget.
+  const workBytes = canonicalBytes(node.payload) + (continuation ? canonicalBytes(continuation) : 0);
+  if (workBytes > PAYLOAD_BYTES) throw queueError("resource_limit", `Work payload and continuation exceed ${PAYLOAD_BYTES} canonical bytes`);
+  if (!Array.isArray(node.depends_on) || node.depends_on.length > PREDECESSORS) throw queueError("resource_limit", `Work may declare at most ${PREDECESSORS} predecessors`);
+  const edges = new Set();
+  let workEdges = 0;
+  let approvals = 0;
+  for (const dependency of node.depends_on) {
+    validateDependency(dependency);
+    const key = edgeKey(dependency);
+    if (edges.has(key)) throw queueError("dependency_invalid", "duplicate predecessor");
+    edges.add(key);
+    if (dependency.kind === "work") workEdges++;
+    if (approvalEdge(dependency)) approvals++;
   }
-  boundedBytes(node.payload, LIMITS.payloadBytes, "Work payload");
-  const workBytes = workPayloadBytes(node);
-  const { workEdges, approvals } = validateWorkEdges(node.depends_on);
-  const continuation = node.continuation;
-  const expected = plainObject(continuation) && continuation.route === "issue" ? 1 : 0;
-  if (approvals !== expected) {
-    throw queueError("request_invalid", "exactly an issue-routed continuation carries one approval gate");
-  }
-  validateWorkReferences(node, workId);
-  if (has(node, "deadline")) {
-    integer(node.deadline, 1, LIMITS.deadlineMinutesMax, "deadline");
+  if (approvals !== (continuation?.route === "issue" ? 1 : 0)) throw queueError("request_invalid", "exactly an issue-routed continuation carries one approval gate");
+  if (Object.hasOwn(node, "subject")) validateResource(node.subject);
+  if (Object.hasOwn(node, "tracker")) validateTracker(node.tracker);
+  if (Object.hasOwn(node, "replacement_of")) {
+    closed(node.replacement_of, ["work_id"], [], "replacement", "request_invalid");
+    identity(node.replacement_of.work_id, "replaced Work");
+    if (node.replacement_of.work_id === node.work_id) throw queueError("work_invalid", "Work cannot replace itself");
   }
   // A worker receives its payload and continuation plus each predecessor's recorded effects.
-  if (workBytes + workEdges * LIMITS.effectsBytes > LIMITS.assignmentBytes) {
-    throw queueError("assignment_limit", "Work payload and predecessor effects cannot fit one assignment");
-  }
+  if (workBytes + workEdges * EFFECTS_BYTES > ASSIGNMENT_BYTES) throw queueError("assignment_limit", "Work payload and predecessor effects cannot fit one assignment");
   return node;
 }
 
 /**
- * Validates the optional continuation and returns the canonical bytes it
- * shares with the payload under the payload bound.
- * @param {WireRecord} node
- * @returns {number}
+ * The successor a finish commit admits for a completed parent: inherited graph,
+ * pool, scheduling, profile, payload and subject; the parent edge, plus the
+ * approval gate of an issue-routed continuation.
+ * @param {Record<string, any>} parent Work record or definition
+ * @param {{route: string, message: string, remaining: number}} continuation
+ * @param {Record<string, any>} [approval] Issue resource gating an issue-routed continuation
  */
-function workPayloadBytes(node) {
-  let total = utf8Length(canonicalGeneric(node.payload));
-  if (has(node, "continuation")) {
-    validateContinuationValue(node.continuation);
-    total += utf8Length(canonicalGeneric(node.continuation));
-  }
-  if (total > LIMITS.payloadBytes) {
-    throw queueError("resource_limit", `Work payload and continuation exceed ${LIMITS.payloadBytes} canonical bytes`);
-  }
-  return total;
-}
-
-/**
- * The structural validation of a Work `continuation`.
- * @param {unknown} value
- */
-function validateContinuationValue(value) {
-  const continuation = closed(value, continuationShape.required, continuationShape.optional, "continuation", "request_invalid");
-  const route = continuation.route;
-  if (typeof route !== "string" || !ENUMS.ContinuationRoute.includes(route)) {
-    throw queueError("request_invalid", `continuation route must be one of ${ENUMS.ContinuationRoute.join(", ")}`);
-  }
-  const message = continuation.message;
-  if (typeof message !== "string") {
-    throw queueError("invalid_unicode", "strings must contain valid Unicode scalar values");
-  }
-  if (isBlank(message)) {
-    throw queueError("request_invalid", "continuation message must be nonblank");
-  }
-  if (utf8Length(message) > LIMITS.continuationMessageBytes) {
-    throw queueError("resource_limit", `continuation message exceeds ${LIMITS.continuationMessageBytes} UTF-8 bytes`);
-  }
-  const remaining = continuation.remaining;
-  if (typeof remaining !== "number" || !Number.isSafeInteger(remaining) || remaining < 0 || remaining > LIMITS.continuationRemainingMax) {
-    throw queueError("request_invalid", `continuation remaining must be an integer 0..${LIMITS.continuationRemainingMax}`);
-  }
-  if (route === "issue" && remaining !== 0) {
-    throw queueError("request_invalid", "an issue-routed continuation carries no automatic budget");
-  }
-}
-
-/**
- * Validates one bounded protocol message: valid Unicode, nonblank, at most
- * limit canonical bytes, never truncated.
- * @param {unknown} value
- * @param {number} limit
- * @param {string} name
- */
-function validateMessage(value, limit, name) {
-  if (typeof value !== "string") {
-    throw queueError("invalid_unicode", "strings must contain valid Unicode scalar values");
-  }
-  if (isBlank(value)) {
-    throw queueError("request_invalid", `${name} must be nonblank`);
-  }
-  boundedBytes(value, limit, name);
-}
-
-/**
- * Validates one WorkSteer message.
- * @param {unknown} value
- */
-function validateSteerMessage(value) {
-  validateMessage(value, LIMITS.steerMessageBytes, "steer message");
-}
-
-/**
- * Validates one ClaimCancellation message.
- * @param {unknown} value
- */
-function validateCancellationMessage(value) {
-  validateMessage(value, LIMITS.cancellationMessageBytes, "cancellation message");
-}
-
-/**
- * The structural validation of a checkpoint Work `steering`.
- * @param {unknown} value
- */
-function validateSteeringValue(value) {
-  if (!Array.isArray(value) || value.length < 1 || value.length > LIMITS.steerMessages) {
-    throw queueError("checkpoint_invalid", `checkpoint Work steering must hold 1..${LIMITS.steerMessages} messages`);
-  }
-  const seen = new Set();
-  for (const entry of value) {
-    const record = closed(entry, steeringShape.required, steeringShape.optional, "checkpoint Work steering", "checkpoint_invalid");
-    const commentId = identity(record.comment_id, "comment_id");
-    validateSteerMessage(record.message);
-    if (seen.has(commentId)) {
-      throw queueError("checkpoint_invalid", "checkpoint Work steering repeats a comment");
-    }
-    seen.add(commentId);
-  }
-}
-
-/**
- * Validates a Work's predecessor list and returns its counts of Work edges and
- * approval gates.
- * @param {unknown} value
- * @returns {{workEdges: number, approvals: number}}
- */
-function validateWorkEdges(value) {
-  if (!Array.isArray(value) || value.length > LIMITS.predecessors) {
-    throw queueError("resource_limit", `Work may declare at most ${LIMITS.predecessors} predecessors`);
-  }
-  const seen = new Set();
-  let workEdges = 0;
-  let approvals = 0;
-  for (const edge of value) {
-    const key = validateDependencyValue(edge);
-    if (seen.has(key)) {
-      throw queueError("dependency_invalid", "duplicate predecessor");
-    }
-    seen.add(key);
-    if (key.startsWith("work:")) {
-      workEdges++;
-    } else if (plainObject(edge) && edge.condition === "approved") {
-      approvals++;
-    }
-  }
-  return { workEdges, approvals };
-}
-
-/**
- * Validates a Work's optional subject, backing Issue and replacement.
- * @param {WireRecord} node
- * @param {string} workId
- */
-function validateWorkReferences(node, workId) {
-  if (has(node, "subject")) {
-    validateResourceValue(node.subject);
-  }
-  if (has(node, "tracker")) {
-    validateTrackerValue(node.tracker);
-  }
-  if (has(node, "replacement_of")) {
-    const replacement = closed(node.replacement_of, replacementShape.required, replacementShape.optional, "replacement", "request_invalid");
-    const replaced = identity(replacement.work_id, "replaced Work");
-    if (replaced === workId) {
-      throw queueError("work_invalid", "Work cannot replace itself");
-    }
-  }
-}
-
-/**
- * Checks one typed Work definition structurally.
- * @param {WireRecord} work
- */
-function validateWork(work) {
-  validateWorkValue(genericValue(work));
-}
-
-/**
- * Builds a Work definition whose identity binds graph and node key.
- * @param {string} graphId
- * @param {string} nodeKey
- * @param {string} pool
- * @param {string} profile
- * @param {number} priority
- * @param {Buffer | Uint8Array | string} payload JSON text
- * @param {WireRecord[] | null | undefined} dependsOn
- * @returns {WireRecord}
- */
-function newWork(graphId, nodeKey, pool, profile, priority, payload, dependsOn) {
-  const canonicalPayload = decodeStrict(canonical(payload));
-  const work = { kind: "Work", work_id: nodeId(graphId, nodeKey), graph_id: graphId, node_key: nodeKey, pool, priority, worker_profile: profile, payload: canonicalPayload, depends_on: dependsOn || [] };
-  validateWork(work);
-  return work;
-}
-
-/**
- * The approval edge of an issue-routed continuation, or null.
- * @param {WireRecord} work
- * @returns {WireRecord | null}
- */
-function approvalGate(work) {
-  if (!work.continuation || work.continuation.route !== "issue") {
-    return null;
-  }
-  return (work.depends_on || []).find(edge => edge.kind === "issue" && edge.condition === "approved") || null;
-}
-
-/**
- * The successor a finish commit admits for a completed parent: inherited
- * graph, pool, scheduling, profile, payload and subject; the parent edge, plus
- * the approval gate of an issue-routed continuation.
- * @param {WireRecord} parent
- * @param {WireRecord} continuation
- * @param {WireRecord | null | undefined} approval
- * @returns {WireRecord}
- */
-function continuationChild(parent, continuation, approval) {
-  const nodeKey = `continuation:${parent.work_id}`;
-  /** @type {WireRecord[]} */
-  const dependsOn = [{ kind: "work", work_id: parent.work_id }];
-  if (approval) {
-    dependsOn.push({ kind: "issue", resource: { ...approval }, condition: "approved" });
-  }
-  /** @type {WireRecord} */
+function continuationChild(parent, { route, message, remaining }, approval = undefined) {
+  const node_key = `continuation:${parent.work_id}`;
+  /** @type {Record<string, any>} */
   const child = {
     kind: "Work",
-    work_id: nodeId(parent.graph_id, nodeKey),
+    work_id: nodeId(parent.graph_id, node_key),
     graph_id: parent.graph_id,
-    node_key: nodeKey,
+    node_key,
     pool: parent.pool,
     priority: parent.priority,
+    fairness_key: parent.fairness_key,
     worker_profile: parent.worker_profile,
-    payload: parent.payload,
-    depends_on: dependsOn,
-    continuation: { route: continuation.route, message: continuation.message, remaining: continuation.remaining },
+    payload: structuredClone(parent.payload),
+    depends_on: [{ kind: "work", work_id: parent.work_id }, ...(approval ? [{ kind: "issue", resource: structuredClone(approval), condition: "approved" }] : [])],
+    continuation: { route, message, remaining },
   };
-  if (parent.subject) {
-    child.subject = { ...parent.subject };
-  }
-  if (parent.deadline) {
-    child.deadline = parent.deadline;
-  }
-  validateWork(child);
-  return child;
+  if (Object.hasOwn(parent, "subject")) child.subject = structuredClone(parent.subject);
+  return validateWork(child);
 }
 
-/**
- * @param {string} state
- * @returns {boolean}
- */
-function pendingWork(state) {
-  return state === "available" || state === "claimed";
+function workDefinition(work) {
+  return Object.fromEntries([...WORK_REQUIRED, ...WORK_OPTIONAL].filter(field => Object.hasOwn(work, field)).map(field => [field, work[field]]));
 }
 
-/**
- * Derived admission bookkeeping, rebuilt from Works whenever absent.
- * @typedef {{
- *   graphs: Map<string, {pool: string, vertices: Set<string>}>,
- *   pending: Map<string, number>,
- *   trackers: Map<string, string>,
- *   approvals: Map<string, string>,
- * }} AdmissionIndex
- */
+function pendingWork(work) {
+  return work.state === "available" || work.state === "claimed";
+}
 
-/**
- * @param {Projection} state
- * @returns {AdmissionIndex}
- */
+const admissionIndexes = new WeakMap();
+
+// Derived admission bookkeeping; rebuilt from state.works whenever absent.
 function admissionIndex(state) {
-  if (!state.admission) {
-    /** @type {AdmissionIndex} */
-    const index = { graphs: new Map(), pending: new Map(), trackers: new Map(), approvals: new Map() };
-    for (const id of sortedKeys(state.works)) {
-      admissionAdd(index, state.works[id]);
-    }
-    state.admission = index;
+  let index = admissionIndexes.get(state);
+  if (!index) {
+    index = { graphs: new Map(), pending: new Map(), trackers: new Map(), approvals: new Map() };
+    for (const work of state.works.values()) indexAdmittedWork(index, work);
+    admissionIndexes.set(state, index);
   }
-  return state.admission;
+  return index;
 }
 
-/**
- * @param {AdmissionIndex} index
- * @param {WireRecord} work
- */
-function admissionAdd(index, work) {
+function indexAdmittedWork(index, work) {
   let graph = index.graphs.get(work.graph_id);
-  if (!graph) {
-    graph = { pool: work.pool, vertices: new Set() };
-    index.graphs.set(work.graph_id, graph);
-  }
+  if (!graph) index.graphs.set(work.graph_id, (graph = { pool: work.pool, vertices: new Set() }));
   graph.vertices.add(`work:${work.work_id}`);
-  for (const edge of work.depends_on || []) {
-    if (edge.kind !== "work") {
-      graph.vertices.add(edgeKey(edge));
-    }
-  }
-  if (pendingWork(work.state)) {
-    index.pending.set(work.pool, (index.pending.get(work.pool) || 0) + 1);
-  }
-  if (work.tracker) {
-    index.trackers.set(issueKey(work.tracker), work.work_id);
-  }
+  for (const edge of work.depends_on) if (edge.kind !== "work") graph.vertices.add(edgeKey(edge));
+  if (pendingWork(work)) index.pending.set(work.pool, (index.pending.get(work.pool) ?? 0) + 1);
+  if (work.tracker) index.trackers.set(issueKey(work.tracker), work.work_id);
   const approval = approvalGate(work);
-  if (approval) {
-    index.approvals.set(issueKey(approval.resource), work.work_id);
-  }
+  if (approval) index.approvals.set(issueKey(approval.resource), work.work_id);
+}
+
+/** Record a Work state transition in the admission index. */
+function trackWorkState(state, work, previousState) {
+  const index = admissionIndexes.get(state);
+  if (!index) return;
+  const before = previousState === "available" || previousState === "claimed";
+  const after = pendingWork(work);
+  if (before !== after) index.pending.set(work.pool, (index.pending.get(work.pool) ?? 0) + (after ? 1 : -1));
+}
+
+function trackTracker(state, work) {
+  const index = admissionIndexes.get(state);
+  if (index && work.tracker) index.trackers.set(issueKey(work.tracker), work.work_id);
+}
+
+function trackerOwner(state, resource) {
+  return admissionIndex(state).trackers.get(issueKey(resource));
 }
 
 /**
- * @param {Projection} state
- * @param {WireRecord} work
- * @param {string} next
- */
-function setWorkState(state, work, next) {
-  const previous = work.state;
-  work.state = next;
-  if (state.admission && pendingWork(previous) !== pendingWork(next)) {
-    const pending = state.admission.pending;
-    pending.set(work.pool, (pending.get(work.pool) || 0) + (pendingWork(next) ? 1 : -1));
-  }
-}
-
-/**
- * Validates new Work against the projection: DAG shape, graph bounds and the
- * per-pool pending ceiling. Existing Work is never re-validated.
- * @param {Projection} state
- * @param {unknown[]} nodes
+ * Validate new Work against the projection: DAG shape, graph bounds and the
+ * per-pool pending ceiling. Existing Work is never re-validated (idempotent).
+ * @param {{works: Map<string, any>}} state
+ * @param {Array<any>} nodes new Work operations, none already admitted
  */
 function validateGraphAdmission(state, nodes) {
   const index = admissionIndex(state);
-  const { admitted, order } = admitWorkNodes(index, nodes);
-  checkAdmissionBounds(state, index, admitted, order);
-  detectCycles(admitted);
-}
-
-/**
- * Validates and decodes new Work in submission order and enforces one Work per
- * backing Issue.
- * @param {AdmissionIndex} index
- * @param {unknown[]} nodes
- * @returns {{admitted: Record<string, WireRecord>, order: string[]}}
- */
-function admitWorkNodes(index, nodes) {
-  /** @type {Record<string, WireRecord>} */
-  const admitted = Object.create(null);
-  /** @type {string[]} */
-  const order = [];
-  for (const value of nodes) {
-    const work = decodeInto(validateWorkValue(value));
-    if (Object.hasOwn(admitted, work.work_id)) {
-      throw queueError("graph_invalid", "duplicate node key within one submission");
+  const admitted = new Map();
+  for (const node of nodes) {
+    validateWork(node);
+    if (admitted.has(node.work_id)) throw queueError("graph_invalid", "duplicate node key within one submission");
+    admitted.set(node.work_id, node);
+    if (node.tracker) {
+      const owner = index.trackers.get(issueKey(node.tracker));
+      if (owner !== undefined && owner !== node.work_id) throw queueError("tracker_binding_conflict", "one Work per tracker");
+      for (const other of admitted.values()) if (other !== node && other.tracker && issueKey(other.tracker) === issueKey(node.tracker)) throw queueError("tracker_binding_conflict", "one Work per tracker");
     }
-    admitted[work.work_id] = work;
-    order.push(work.work_id);
-    checkIssueBindings(index, work, admitted, order.slice(0, -1));
+    const approval = approvalGate(node);
+    // One successor per approval resource; finish admits continuations one at a time.
+    if (approval && (index.approvals.get(issueKey(approval.resource)) ?? node.work_id) !== node.work_id) throw queueError("issue_binding_conflict", "one successor per approval Issue");
   }
-  return { admitted, order };
-}
-
-/**
- * Enforces one Work per backing Issue and one successor per approval Issue.
- * @param {AdmissionIndex} index
- * @param {WireRecord} work
- * @param {Record<string, WireRecord>} admitted
- * @param {string[]} earlier
- */
-function checkIssueBindings(index, work, admitted, earlier) {
-  if (work.tracker) {
-    const key = issueKey(work.tracker);
-    const owner = index.trackers.get(key);
-    if (owner !== undefined && owner !== work.work_id) {
-      throw queueError("tracker_binding_conflict", "one Work per tracker");
-    }
-    for (const id of earlier) {
-      const other = admitted[id];
-      if (other.tracker && issueKey(other.tracker) === key) {
-        throw queueError("tracker_binding_conflict", "one Work per tracker");
-      }
-    }
-  }
-  const approval = approvalGate(work);
-  if (approval) {
-    const owner = index.approvals.get(issueKey(approval.resource));
-    if (owner !== undefined && owner !== work.work_id) {
-      throw queueError("issue_binding_conflict", "one successor per approval Issue");
-    }
-  }
-}
-
-/**
- * Checks predecessors, graph pools, graph vertex counts and per-pool pending
- * counts of new Work.
- * @param {Projection} state
- * @param {AdmissionIndex} index
- * @param {Record<string, WireRecord>} admitted
- * @param {string[]} order
- */
-function checkAdmissionBounds(state, index, admitted, order) {
-  // Insertion order is the order in which graphs first appear.
-  /** @type {Map<string, Set<string>>} */
+  const candidate = id => admitted.get(id) || state.works.get(id);
   const graphVertices = new Map();
-  /** @type {Map<string, string>} */
   const graphPools = new Map();
-  /** @type {Map<string, number>} */
   const pending = new Map();
-  for (const id of order) {
-    const node = admitted[id];
+  for (const node of admitted.values()) {
     const existing = index.graphs.get(node.graph_id);
-    const vertices = graphVertices.get(node.graph_id) || new Set(existing ? existing.vertices : []);
+    const vertices = graphVertices.get(node.graph_id) ?? new Set(existing?.vertices);
     vertices.add(`work:${node.work_id}`);
-    addEdgeVertices(state, node, admitted, vertices);
+    for (const edge of node.depends_on) {
+      if (edge.kind === "work") {
+        const parent = candidate(edge.work_id);
+        if (!parent || parent.graph_id !== node.graph_id || parent.pool !== node.pool) throw queueError("dependency_invalid", `missing, foreign, or self predecessor of ${node.node_key}`);
+      } else vertices.add(edgeKey(edge));
+    }
     graphVertices.set(node.graph_id, vertices);
-    let pool = graphPools.get(node.graph_id);
-    if (pool === undefined && existing) {
-      pool = existing.pool;
-    }
-    if (pool !== undefined && pool !== node.pool) {
-      throw queueError("graph_invalid", "graph must stay in one pool");
-    }
+    const pool = graphPools.get(node.graph_id) ?? existing?.pool;
+    if (pool !== undefined && pool !== node.pool) throw queueError("graph_invalid", "graph must stay in one pool");
     graphPools.set(node.graph_id, node.pool);
-    const count = pending.get(node.pool) ?? index.pending.get(node.pool) ?? 0;
-    pending.set(node.pool, count + 1);
+    pending.set(node.pool, (pending.get(node.pool) ?? index.pending.get(node.pool) ?? 0) + 1);
   }
-  for (const vertices of graphVertices.values()) {
-    if (vertices.size > LIMITS.graphNodes) {
-      throw queueError("resource_limit", `graph exceeds ${LIMITS.graphNodes} Work and gate vertices`);
-    }
-  }
-  for (const count of pending.values()) {
-    if (count > LIMITS.maxPendingWork) {
-      throw queueError("resource_limit", `pool exceeds ${LIMITS.maxPendingWork} pending Work`);
-    }
-  }
-}
-
-/**
- * Requires every Work predecessor of node to exist in its graph and pool, and
- * adds its external gates to the graph vertices.
- * @param {Projection} state
- * @param {WireRecord} node
- * @param {Record<string, WireRecord>} admitted
- * @param {Set<string>} vertices
- */
-function addEdgeVertices(state, node, admitted, vertices) {
-  for (const edge of node.depends_on) {
-    if (edge.kind !== "work") {
-      vertices.add(edgeKey(edge));
-      continue;
-    }
-    const placement = predecessorPlacement(state, edge.work_id, admitted);
-    if (!placement || placement.graph !== node.graph_id || placement.pool !== node.pool) {
-      throw queueError("dependency_invalid", `missing, foreign, or self predecessor of ${node.node_key}`);
-    }
-  }
-}
-
-/**
- * The graph and pool of new or existing Work, or null.
- * @param {Projection} state
- * @param {string} id
- * @param {Record<string, WireRecord>} admitted
- * @returns {{graph: string, pool: string} | null}
- */
-function predecessorPlacement(state, id, admitted) {
-  if (Object.hasOwn(admitted, id)) {
-    const node = admitted[id];
-    return { graph: node.graph_id, pool: node.pool };
-  }
-  const work = state.works[id];
-  if (work) {
-    return { graph: work.graph_id, pool: work.pool };
-  }
-  return null;
-}
-
-/**
- * Reports the first Work dependency cycle among newly admitted Work, visiting
- * depth-first roots in Work identity order.
- * @param {Record<string, WireRecord>} admitted
- */
-function detectCycles(admitted) {
-  /** @type {Map<string, number>} */
+  for (const vertices of graphVertices.values()) if (vertices.size > GRAPH_NODES) throw queueError("resource_limit", `graph exceeds ${GRAPH_NODES} Work and gate vertices`);
+  for (const count of pending.values()) if (count > MAX_PENDING_WORK) throw queueError("resource_limit", `pool exceeds ${MAX_PENDING_WORK} pending Work`);
   const colors = new Map();
-  /** @type {string[]} */
-  const path = [];
-  /** @param {string} id */
-  const visit = id => {
+  for (const id of [...admitted.keys()].sort(utf8Compare)) {
+    if (colors.get(id) === 2) continue;
+    const stack = [{ id, next: 0 }];
     colors.set(id, 1);
-    path.push(id);
-    for (const edge of admitted[id].depends_on) {
-      if (edge.kind !== "work" || !Object.hasOwn(admitted, edge.work_id) || colors.get(edge.work_id) === 2) {
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const edges = admitted.get(frame.id).depends_on;
+      if (frame.next === edges.length) {
+        colors.set(frame.id, 2);
+        stack.pop();
         continue;
       }
+      const edge = edges[frame.next++];
+      // An admitted predecessor cannot point back into a new batch.
+      if (edge.kind !== "work" || !admitted.has(edge.work_id) || colors.get(edge.work_id) === 2) continue;
       if (colors.get(edge.work_id) === 1) {
-        const cycle = path.slice(path.indexOf(edge.work_id)).map(entry => admitted[entry].node_key);
-        cycle.push(admitted[edge.work_id].node_key);
+        const start = stack.findIndex(entry => entry.id === edge.work_id);
+        const cycle = [...stack.slice(start).map(entry => entry.id), edge.work_id].map(member => candidate(member).node_key);
         throw queueError("dependency_cycle", cycle.join(" -> "));
       }
-      visit(edge.work_id);
+      colors.set(edge.work_id, 1);
+      stack.push({ id: edge.work_id, next: 0 });
     }
-    colors.set(id, 2);
-    path.pop();
-  };
-  for (const id of sortedKeys(admitted)) {
-    if (colors.get(id) === 2) {
-      continue;
-    }
-    visit(id);
   }
+  return nodes;
+}
+
+/** Record newly admitted Work in the admission index (after validateGraphAdmission). */
+function trackAdmittedWork(state, work) {
+  const index = admissionIndexes.get(state);
+  if (index) indexAdmittedWork(index, work);
+}
+
+/** An external edge is satisfied only by a ready Observation of its exact gate. */
+function observationSatisfies(observation) {
+  return observation?.state === "ready";
 }
 
 /**
- * Whether every predecessor edge of work is satisfied, and why not.
- * @param {Projection} state
- * @param {WireRecord} work
- * @returns {{ready: boolean, reason: string}}
+ * @returns {{ready: boolean, reason: string, work_id?: string}}
  */
 function dependencyStatus(state, work) {
-  for (const edge of work.depends_on || []) {
+  for (const edge of work.depends_on) {
     if (edge.kind === "work") {
-      const parent = state.works[edge.work_id];
-      if (!parent || parent.state === "cancelled") {
-        return { ready: false, reason: "dependency_failed" };
-      }
-      if (parent.state !== "completed") {
-        return { ready: false, reason: "dependency_pending" };
-      }
-      continue;
-    }
-    const observation = state.observations[gateKey(edge.resource, edge.condition)];
-    if (!observation) {
-      return { ready: false, reason: "external_unobserved" };
-    }
-    if (observation.state !== "ready") {
-      return { ready: false, reason: "external_waiting" };
+      const parent = state.works.get(edge.work_id);
+      if (!parent || parent.state === "cancelled") return { ready: false, reason: "dependency_failed", work_id: edge.work_id };
+      if (parent.state !== "completed") return { ready: false, reason: "dependency_pending", work_id: edge.work_id };
+    } else {
+      const observation = state.observations.get(gateKey(edge.resource, edge.condition));
+      if (!observation) return { ready: false, reason: "external_unobserved" };
+      if (!observationSatisfies(observation)) return { ready: false, reason: "external_waiting" };
     }
   }
   return { ready: true, reason: "ready" };
 }
 
-/**
- * Whether work has any Work predecessor that is missing or cancelled.
- * @param {Projection} state
- * @param {WireRecord} work
- * @returns {boolean}
- */
-function hasFailedDependency(state, work) {
-  for (const edge of work.depends_on || []) {
-    if (edge.kind !== "work") {
-      continue;
-    }
-    const parent = state.works[edge.work_id];
-    if (!parent || parent.state === "cancelled") {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * The result references of work: each Work predecessor's completion and effects.
- * @param {Projection} state
- * @param {WireRecord} work
- * @returns {WireRecord[]}
- */
 function resultReferences(state, work) {
-  const refs = [];
-  for (const edge of work.depends_on || []) {
-    if (edge.kind !== "work") {
-      continue;
-    }
-    const parent = state.works[edge.work_id];
-    if (!parent || parent.state !== "completed") {
-      throw queueError("dependency_pending", "predecessor Work has not completed");
-    }
-    refs.push({ work_id: parent.work_id, result_commit_id: parent.completion_id || "", descriptor: parent.effects === undefined ? null : parent.effects });
-  }
-  return refs;
-}
-
-/**
- * Per predecessor edge of work, "" for a Work edge and the observed state (or
- * "unobserved") of an external gate; null when work has no external gate.
- * @param {Projection} state
- * @param {WireRecord | null | undefined} work
- * @returns {string[] | null}
- */
-function gates(state, work) {
-  if (!work || !(work.depends_on || []).some(edge => edge.kind !== "work")) {
-    return null;
-  }
-  return work.depends_on.map(edge => {
-    if (edge.kind === "work") {
-      return "";
-    }
-    const observation = state.observations[gateKey(edge.resource, edge.condition)];
-    return observation ? observation.state : "unobserved";
-  });
+  return work.depends_on
+    .filter(edge => edge.kind === "work")
+    .map(edge => {
+      const parent = state.works.get(edge.work_id);
+      if (!parent || parent.state !== "completed") throw queueError("dependency_pending", "predecessor Work has not completed");
+      return { work_id: parent.work_id, result_commit_id: parent.completion_id, descriptor: parent.effects };
+    });
 }
 
 module.exports = {
-  WORK_SHAPE,
+  CONTINUATION_MESSAGE_BYTES,
+  CONTINUATION_REMAINING_MAX,
+  CONTINUATION_ROUTES,
+  ISSUE_CONDITIONS,
+  STEER_MESSAGES,
+  STEER_MESSAGE_BYTES,
+  WORK_OPTIONAL,
+  WORK_REQUIRED,
+  approvalGate,
+  trackerOwner,
+  continuationChild,
+  dependencyStatus,
   gateKey,
   issueKey,
-  conditionsFor,
-  validateResourceValue,
-  validateTrackerValue,
-  validateDependencyValue,
-  edgeKey,
-  validateWorkValue,
-  validateContinuationValue,
-  validateSteerMessage,
-  validateCancellationMessage,
-  validateSteeringValue,
-  validateWork,
-  newWork,
-  approvalGate,
-  continuationChild,
-  pendingWork,
-  admissionIndex,
-  admissionAdd,
-  setWorkState,
-  validateGraphAdmission,
-  dependencyStatus,
-  hasFailedDependency,
+  nodeId,
+  observationSatisfies,
   resultReferences,
-  gates,
+  trackAdmittedWork,
+  trackTracker,
+  trackWorkState,
+  validateDependency,
+  validateGraphAdmission,
+  validateResource,
+  validateContinuation,
+  validateSteerMessage,
+  validateSteering,
+  validateTracker,
+  validateWork,
+  workDefinition,
 };

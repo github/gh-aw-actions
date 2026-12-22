@@ -28,10 +28,12 @@ const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_help
 const { hardenUnicodeText } = require("./sanitize_content_core.cjs");
 const { logStagedPreviewInfo } = require("./staged_preview.cjs");
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
-const { resolveLabelTarget } = require("./label_target_helpers.cjs");
+const { resolveSafeOutputIssueTarget } = require("./temporary_id.cjs");
 const { attachExecutionState, fetchIssueState, normalizeLabelNames } = require("./safe_output_execution_metadata.cjs");
 const { createCountGatedHandler } = require("./handler_scaffold.cjs");
 const { withRetry, RATE_LIMIT_RETRY_CONFIG } = require("./error_recovery.cjs");
+const { resolveInvocationContext } = require("./invocation_context_helpers.cjs");
+const { resolveTarget } = require("./safe_output_helpers.cjs");
 const { applyIssueLabelChanges } = require("./github_api_helpers.cjs");
 
 const POLICY_REJECTION_ERROR_NAME = "ReplaceLabelPolicyRejectionError";
@@ -132,9 +134,39 @@ const main = createCountGatedHandler({
       const { repo: itemRepo, repoParts } = repoResult;
       core.info(`Target repository: ${itemRepo}`);
 
-      const targetResult = resolveLabelTarget({ target, message, context, resolvedTemporaryIds, repoParts, handlerType: HANDLER_TYPE });
-      if (!targetResult.success) return targetResult;
-      const { number: itemNumber, contextType } = targetResult;
+      let itemNumber;
+      let contextType;
+
+      if (target === "*") {
+        const effectiveContext = resolveInvocationContext(context);
+        const triggeringItemNumber = effectiveContext.eventPayload?.issue?.number ?? effectiveContext.eventPayload?.pull_request?.number;
+        const targetResult = resolveSafeOutputIssueTarget({ message, resolvedTemporaryIds, repoParts, handlerType: HANDLER_TYPE });
+        if (!targetResult.success) return targetResult;
+        itemNumber = targetResult.number ?? triggeringItemNumber;
+        contextType = effectiveContext.eventPayload?.pull_request ? "pull request" : "issue";
+      } else if (target === "triggering") {
+        const targetResult = resolveTarget({ targetConfig: target, item: message, context, itemType: HANDLER_TYPE, supportsPR: true });
+        if (!targetResult.success) {
+          if (targetResult.shouldFail === false) {
+            core.warning(targetResult.error);
+            return { success: false, skipped: true, reason: targetResult.error, error: targetResult.error };
+          }
+          return targetResult;
+        }
+        itemNumber = targetResult.number;
+        contextType = targetResult.contextType;
+      } else {
+        const effectiveContext = resolveInvocationContext(context);
+        itemNumber = Number(target);
+        contextType = effectiveContext.eventPayload?.pull_request ? "pull request" : "issue";
+      }
+
+      itemNumber = Number(itemNumber);
+      if (!Number.isInteger(itemNumber) || itemNumber <= 0) {
+        const error = target !== "*" && target !== "triggering" ? "Invalid issue/PR number" : "No issue/PR number available";
+        core.warning(error);
+        return { success: false, error };
+      }
 
       const labelToRemove = String(message.label_to_remove ?? "").trim();
       const labelToAdd = String(message.label_to_add ?? "").trim();
@@ -247,19 +279,14 @@ const main = createCountGatedHandler({
           `replace_label on ${contextType} #${itemNumber} in ${itemRepo}`
         );
 
-        const removeStillPresent = (/** @type {string[]} */ names) => labelToRemoveIsPresent && labelToRemove !== labelToAdd && names.includes(labelToRemove);
-        let updatedLabelNames = updatedLabels;
-        if (!updatedLabelNames.includes(labelToAdd) || removeStillPresent(updatedLabelNames)) {
-          const verifiedState = await withRetry(() => fetchIssueState(githubClient, repoParts, itemNumber), LABEL_UPDATE_RETRY_CONFIG, `verify replace_label on ${contextType} #${itemNumber} in ${itemRepo}`);
-          updatedLabelNames = normalizeLabelNames(verifiedState.labels);
-        }
+        const updatedLabelNames = updatedLabels;
 
         if (!updatedLabelNames.includes(labelToAdd)) {
           const error = `replace_label: label_to_add ${JSON.stringify(labelToAdd)} not found after label update`;
           core.error(error);
           return { success: false, error };
         }
-        if (removeStillPresent(updatedLabelNames)) {
+        if (labelToRemoveIsPresent && labelToRemove !== labelToAdd && updatedLabelNames.includes(labelToRemove)) {
           const error = `replace_label: label_to_remove ${JSON.stringify(labelToRemove)} still present after label update`;
           core.error(error);
           return { success: false, error };

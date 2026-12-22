@@ -608,49 +608,6 @@
           "description": "Unique temporary identifier for this pull request. Canonical form: '#aw_' followed by 3 to 12 alphanumeric or underscore characters (A-Za-z0-9_) \u2014 e.g., '#aw_pr1', '#aw_fix_123'. The bare 'aw_pr1' form is also accepted and normalised to '#aw_pr1'. Use this same '#aw_ID' form in body text to cross-reference this PR; these references are replaced with the real pull request number after creation.",
           "x-synonyms": ["temporaryId"]
         },
-        "artifacts": {
-          "type": "array",
-          "maxItems": 5,
-          "description": "Optional review evidence to publish on the new PR's Artifacts tab (GitHub.com, workflow repository only; disabled by default, enable with max-artifacts 1-5). Each item needs a stable name and exactly one of content or file. For Markdown PNG attachments, pass each basename in attachments and reference it in content as ![description](filename.png). '#aw_ID' temporary ID references in content, including this PR's temporary_id, are replaced with real numbers before publishing. Never include secrets, private logs or external resources.",
-          "items": {
-            "type": "object",
-            "required": ["name"],
-            "properties": {
-              "name": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 231,
-                "description": "Stable, nonnumeric report name, e.g. Verification. Start and end with a letter or number; internal spaces, periods, underscores and hyphens are allowed."
-              },
-              "artifact_type": {
-                "type": "string",
-                "enum": ["generic", "embedded_html"],
-                "default": "generic",
-                "description": "Markdown or self-contained HTML. Use details/summary for interaction, without scripts, attributes or external resources."
-              },
-              "content": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 32768,
-                "description": "Complete UTF-8 report within max-size, including final attachment URLs."
-              },
-              "file": {
-                "type": "string",
-                "description": "Basename of a generated UTF-8 report directly under /tmp/gh-aw/agent. Respect max-size and allowed-extensions."
-              },
-              "attachments": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "maxItems": 3,
-                "uniqueItems": true,
-                "description": "Markdown only: generated PNG basenames within max-attachments and max-attachments-size. Reference each as ![description](filename.png). Keep all serialized safe outputs below 64 KiB."
-              }
-            },
-            "additionalProperties": false
-          }
-        },
         "secrecy": {
           "type": "string",
           "description": "Confidentiality level of the message content (e.g., \"public\", \"internal\", \"private\")."
@@ -1299,38 +1256,6 @@
     }
   },
   {
-    "name": "create_issue_artifact",
-    "description": "Experimental. Attach one new artifact to an existing GitHub issue without editing the issue or its existing artifacts. Provide artifact.name and exactly one of artifact.body or artifact.path. issue_number is required only for target: '*'.",
-    "inputSchema": {
-      "type": "object",
-      "required": ["artifact"],
-      "properties": {
-        "artifact": {
-          "type": "object",
-          "description": "Artifact to attach, with a name and exactly one of inline body or file path, e.g. {\"name\":\"Report\",\"body\":\"Summary\"}.",
-          "required": ["name"],
-          "oneOf": [{ "required": ["body"] }, { "required": ["path"] }],
-          "properties": {
-            "name": { "type": "string", "minLength": 1, "pattern": ".*\\S.*" },
-            "type": { "type": "string", "enum": ["generic", "plan", "link", "embedded_html"], "default": "generic" },
-            "body": { "type": "string", "minLength": 1, "description": "Inline artifact content: Markdown, a URL, or HTML source, according to type." },
-            "path": { "type": "string", "pattern": "^/", "description": "Literal absolute path to a UTF-8 text file in the workspace or /tmp/gh-aw/agent. The backend reads it before recording the request." }
-          },
-          "additionalProperties": false
-        },
-        "issue_number": {
-          "type": ["integer", "string"],
-          "description": "Positive issue number or temporary issue ID. Applies only when the workflow sets target: '*'."
-        },
-        "repo": { "type": "string", "description": "Optional destination repository allowed by workflow configuration." }
-      },
-      "additionalProperties": false
-    },
-    "x-safe-outputs-target-requirements": {
-      "*": { "primary": "issue_number", "anyOf": ["issue_number"] }
-    }
-  },
-  {
     "name": "update_issue",
     "description": "Update an existing GitHub issue's title, body, labels, assignees, milestone, or artifacts WITHOUT closing it. This tool is primarily for editing issue metadata and content. REQUIRED: Provide at least one of: status, title, body, labels, assignees, milestone, or artifacts. While it supports changing status between 'open' and 'closed', use close_issue instead when you want to close an issue with a closing comment. Body updates support replacing, appending to, prepending content, or updating a per-run \"island\" section. IMPORTANT: The behavior of this tool depends on the workflow's `update-issue: target:` configuration. When `target: triggering` (the default), the tool always updates the issue that triggered the workflow and `issue_number` is ignored. When `target: '*'`, the `issue_number` field controls which issue is updated. The tool will fail (not skip silently) when `target: triggering` and there is no triggering issue (e.g., in scheduled or workflow_dispatch workflows).",
     "inputSchema": {
@@ -1679,14 +1604,14 @@
   },
   {
     "name": "upload_code_coverage",
-    "description": "Upload a code coverage report (e.g. a Cobertura XML file) to GitHub's code coverage API via actions/upload-code-coverage. Ordinary calls use /tmp/gh-aw/safeoutputs/upload-code-coverage/ and cannot read its reserved claims/ subtree; Claim-scoped calls use their private claims/<namespace>/ staging directory. Nested reports are copied to the applicable staging root, which requires Linux; on macOS and Windows, place the report directly at that root. A root-level report does not need copying. Shell variable syntax (for example, \"$VAR/...\") must NOT appear in file values because variables are not expanded in JSON strings. Only one coverage report can be uploaded per run.",
+    "description": "Upload a code coverage report (e.g. a Cobertura XML file) to GitHub's code coverage API via actions/upload-code-coverage. Before calling this tool, write or copy the coverage report file into the upload-code-coverage staging directory at /tmp/gh-aw/safeoutputs/upload-code-coverage/ (or provide an absolute path / workspace-relative path, which will be auto-copied into staging). Shell variable syntax (for example, \"$VAR/...\") must NOT appear in file values because variables are not expanded in JSON strings. Only one coverage report can be uploaded per run.",
     "inputSchema": {
       "type": "object",
       "required": ["file", "language", "label"],
       "properties": {
         "file": {
           "type": "string",
-          "description": "Path to the Cobertura XML coverage report. Three formats are accepted: (1) filename or relative path (e.g., \"cobertura.xml\" or \"coverage/cobertura.xml\") for files already in the applicable staging directory; (2) absolute path (e.g., \"/tmp/gh-aw/coverage/cobertura.xml\") to auto-copy from disk into the staging directory; (3) workspace-relative path resolved from the workspace root. Copying nested or external files requires Linux; on macOS and Windows, place the report directly at the applicable staging root. Ordinary calls cannot read from the reserved claims/ subtree. Do NOT use shell variable syntax like \"$VAR/...\" because shell variables are not expanded in JSON string values."
+          "description": "Path to the Cobertura XML coverage report. Three formats are accepted: (1) filename or relative path (e.g., \"cobertura.xml\" or \"coverage/cobertura.xml\") for files already in the upload staging directory at /tmp/gh-aw/safeoutputs/upload-code-coverage/; (2) absolute path (e.g., \"/tmp/gh-aw/coverage/cobertura.xml\") to auto-copy from disk into the staging directory; (3) workspace-relative path resolved from the workspace root. Do NOT use shell variable syntax like \"$VAR/...\" because shell variables are not expanded in JSON string values."
         },
         "language": {
           "type": "string",
@@ -1797,9 +1722,9 @@
       "properties": {
         "message": {
           "type": "string",
-          "description": "Status or completion message to log. Should explain what was analyzed and the outcome (e.g., 'Code review complete - no issues found', 'Analysis complete - all tests passing'). Use message or its alias body. Serialize any metrics or structured run summary into this single string; other named fields (for example processed, skipped) are not accepted.",
+          "description": "Status or completion message to log. Should explain what was analyzed and the outcome (e.g., 'Code review complete - no issues found', 'Analysis complete - all tests passing'). This is the only content field noop accepts; common aliases (reason, summary, details, text, note, status) are accepted and mapped to message. Serialize any metrics or structured run summary into this single string; other named fields (for example processed, skipped) are not accepted and cause a missing-message error.",
           "maxLength": 65536,
-          "x-synonyms": ["reason", "summary", "details", "text", "note", "status", "body"]
+          "x-synonyms": ["reason", "summary", "details", "text", "note", "status"]
         },
         "secrecy": {
           "type": "string",
@@ -2387,55 +2312,18 @@
   },
   {
     "name": "push_repo_memory",
-    "description": "Validate repo-memory files are within configured size limits before the workflow completes. Call this after writing files to memory to check that the total size is within limits. Returns an error if files are too large, with guidance on how to reduce memory size so the memory can be saved successfully. Usually call with no arguments: memory_id is optional and defaults to 'default', which is the directory name under /tmp/gh-aw/repo-memory/.",
+    "description": "Validate repo-memory files are within configured size limits before the workflow completes. Call this after writing files to memory to check that the total size is within limits. Returns an error if files are too large, with guidance on how to reduce memory size so the memory can be saved successfully.",
     "inputSchema": {
       "type": "object",
       "required": [],
       "properties": {
         "memory_id": {
           "type": "string",
-          "description": "Optional. Memory identifier to validate: the directory name under /tmp/gh-aw/repo-memory/ (usually 'default'). Defaults to 'default' if not specified. Do NOT use the repo-memory branch-name suffix (e.g. from memory/<suffix>), the workflow name, or any other guess; an unknown ID fails with the list of available IDs.",
+          "description": "Memory identifier to validate. Defaults to 'default' if not specified.",
           "x-synonyms": ["memoryId"]
         }
       },
       "additionalProperties": false
-    }
-  },
-  {
-    "name": "create_pull_request_artifact",
-    "description": "Publish versioned review evidence on the PR Artifacts tab, not a conversation comment or downloadable Actions artifact. Evaluate the PR head, not the merge commit. Reuse the same name and type across runs. Provide content OR file. For Markdown PNG attachments, pass each basename in attachments and reference it in content as ![description](filename.png). Never include secrets, private logs or external resources.",
-    "inputSchema": {
-      "type": "object",
-      "required": ["name"],
-      "properties": {
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 231,
-          "description": "Stable, nonnumeric report name, e.g. Verification. Start and end with a letter or number; internal spaces, periods, underscores and hyphens are allowed."
-        },
-        "artifact_type": {
-          "type": "string",
-          "enum": ["generic", "embedded_html"],
-          "default": "generic",
-          "description": "Markdown or self-contained HTML. Use details/summary for interaction, without scripts, attributes or external resources."
-        },
-        "content": { "type": "string", "minLength": 1, "maxLength": 32768, "description": "Complete UTF-8 report within max-size, including final attachment URLs." },
-        "file": { "type": "string", "description": "Basename of a generated UTF-8 report directly under /tmp/gh-aw/agent. Respect max-size and allowed-extensions." },
-        "attachments": {
-          "type": "array",
-          "items": { "type": "string" },
-          "maxItems": 3,
-          "uniqueItems": true,
-          "description": "Markdown only: generated PNG basenames within max-attachments and max-attachments-size. Reference each as ![description](filename.png). Keep all serialized safe outputs below 64 KiB."
-        },
-        "pull_request_number": { "type": "integer", "minimum": 1, "description": "PR in this repository; required for target: '*'. Otherwise inferred." },
-        "head_sha": { "type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$", "description": "Full head SHA evaluated. Required when the event does not supply the target PR head; never substitute a newer head." }
-      },
-      "additionalProperties": false
-    },
-    "x-safe-outputs-target-requirements": {
-      "*": { "primary": "pull_request_number", "anyOf": ["pull_request_number"] }
     }
   },
   {

@@ -16,7 +16,7 @@ const { resolveAICreditsFailureState } = require("./ai_credits_context.cjs");
 const { collectCodexMixedRecords } = require("./parse_codex_log.cjs");
 const { normalizeCodexSession } = require("./codex_session.cjs");
 const { projectSessionResult, observedSessionModel } = require("./agent_session.cjs");
-const { resolveEffectiveModel, resolveModelRoutingSummary, resolveAdaptiveRoutingTelemetry, resolveRoutingObservation, resolveRoutingSelectionProvenance } = require("./model_attribution.cjs");
+const { resolveEffectiveModel, resolveModelRoutingSummary, resolveRoutingLearningTelemetry, resolveRoutingObservation, resolveRoutingSelectionProvenance } = require("./model_attribution.cjs");
 const { normalizeHarnessRetryRecord } = require("./harness_retry_record.cjs");
 const { isDurableSessionRecord } = require("./durable_session_record.cjs");
 const { readEvalsNotEvaluatedStatus } = require("./evals_status.cjs");
@@ -32,10 +32,6 @@ const {
   OTEL_ATTR_DEPLOYMENT_ENVIRONMENT_NAME,
   OTEL_ATTR_ENGINE_ID,
   OTEL_ATTR_ERROR_TYPE,
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_EXPLORE_REASON,
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_REASON,
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_ROLE,
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_SELECTION_DIFFERS,
   OTEL_ATTR_GITHUB_RUN_ID,
   OTEL_ATTR_GEN_AI_AGENT_NAME,
   OTEL_ATTR_GEN_AI_PROVIDER_NAME,
@@ -131,16 +127,12 @@ function resolveRunGenAiServerAddress(awInfo) {
   return genAiServerAddress(awInfo?.genai_server_address) || genAiServerAddress(process.env.GH_AW_INFO_GENAI_ENDPOINT);
 }
 
-/**
- * True unless OTEL_SEMCONV_STABILITY_OPT_IN contains gen_ai_compat (spec §6.7).
- * gen_ai_v1 and gen_ai_latest_experimental are accepted but no longer required;
- * gen_ai_compat takes precedence when both are listed.
- */
+/** True when OTEL_SEMCONV_STABILITY_OPT_IN contains gen_ai_v1 (spec §6.7). */
 function isGenAiV1() {
-  return !(process.env.OTEL_SEMCONV_STABILITY_OPT_IN || "")
+  return (process.env.OTEL_SEMCONV_STABILITY_OPT_IN || "")
     .split(",")
     .map(s => s.trim())
-    .includes("gen_ai_compat");
+    .includes("gen_ai_v1");
 }
 
 const GEN_AI_SCHEMA_URL = "https://opentelemetry.io/schemas/1.45.0";
@@ -940,13 +932,6 @@ function buildEvalTelemetry(evalResults, eventTimeMs, notEvaluated = null) {
 // Custom OTLP attributes (GH_AW_OTLP_ATTRIBUTES)
 // ---------------------------------------------------------------------------
 
-const ADAPTIVE_ROUTING_SPAN_ATTRIBUTES = new Set([
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_EXPLORE_REASON,
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_REASON,
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_ROLE,
-  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_SELECTION_DIFFERS,
-]);
-
 /**
  * Parse the GH_AW_OTLP_ATTRIBUTES environment variable into a plain object.
  * The variable is a JSON-encoded `Record<string, string>` injected by the
@@ -984,12 +969,10 @@ function buildCustomOTLPAttributes() {
 
   const result = [];
   for (const [key, value] of Object.entries(customDefs)) {
-    if (!key || typeof value !== "string" || !value) continue;
-    if (ADAPTIVE_ROUTING_SPAN_ATTRIBUTES.has(key)) {
-      console.warn(`[otlp] Ignoring custom span attribute "${key}": reserved for adaptive routing telemetry`);
-      continue;
+    if (typeof key !== "string" || !key || typeof value !== "string") continue;
+    if (value !== "") {
+      result.push(buildAttr(key, value));
     }
-    result.push(buildAttr(key, value));
   }
   return result;
 }
@@ -1067,10 +1050,9 @@ function hasProxyConfigured(endpoint) {
  * @param {Record<string, string>} headers
  * @param {string | Buffer} body
  * @param {boolean} allowRedirects
- * @param {number} timeoutMs
  * @returns {{ ok: boolean, status: number, statusText: string, responseBody: Buffer, contentType: string, diagnosticsUnavailable: boolean, hasLocation: boolean }}
  */
-function sendOTLPViaCurl(url, headers, body, allowRedirects = true, timeoutMs = 15000) {
+function sendOTLPViaCurl(url, headers, body, allowRedirects = true) {
   /** @type {string[]} */
   const args = [
     // Must be first when redirects are blocked: ignore curlrc settings that could re-enable them.
@@ -1083,7 +1065,7 @@ function sendOTLPViaCurl(url, headers, body, allowRedirects = true, timeoutMs = 
     "-",
     // Let curl finish and emit its status before the subprocess deadline.
     "--max-time",
-    String(Math.min(10, timeoutMs / 1000)),
+    "10",
     "--max-filesize",
     String(MAX_OTLP_RESPONSE_BYTES),
     "--write-out",
@@ -1103,7 +1085,7 @@ function sendOTLPViaCurl(url, headers, body, allowRedirects = true, timeoutMs = 
     input: body,
     stdio: ["pipe", "pipe", "pipe"],
     maxBuffer: MAX_OTLP_RESPONSE_BYTES + 4096,
-    timeout: timeoutMs,
+    timeout: 15_000,
   });
 
   const interrupted = result.error && "code" in result.error && (result.error.code === "ENOBUFS" || result.error.code === "ETIMEDOUT");
@@ -1421,7 +1403,7 @@ function isSafeOTLPMetricsURL(value) {
  *
  * @param {OTLPEndpointEntry[]} endpoints  - Resolved endpoint list from {@link parseOTLPEndpoints}
  * @param {any} payload                 - Serialisable OTLP JSON object
- * @param {{ maxRetries?: number, baseDelayMs?: number, timeoutMs?: number, onError?: () => void, skipJSONL?: boolean, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
+ * @param {{ maxRetries?: number, baseDelayMs?: number, skipJSONL?: boolean, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
  * @returns {Promise<boolean[]>} Per-endpoint export success, in `endpoints` order.
  */
 async function sendOTLPToAllEndpoints(endpoints, payload, opts = {}) {
@@ -1471,14 +1453,10 @@ async function sendOTLPToAllEndpoints(endpoints, payload, opts = {}) {
  *
  * @param {string} endpoint  - OTLP base URL (e.g. https://traces.example.com:4317)
  * @param {any} payload   - Serialisable OTLP JSON object
- * @param {{ maxRetries?: number, baseDelayMs?: number, timeoutMs?: number, onError?: () => void, skipJSONL?: boolean, headersOverride?: string, exactEndpoint?: boolean, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
+ * @param {{ maxRetries?: number, baseDelayMs?: number, skipJSONL?: boolean, headersOverride?: string, exactEndpoint?: boolean, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
  * @returns {Promise<boolean>}
  */
-async function sendOTLPSpan(
-  endpoint,
-  payload,
-  { maxRetries = 2, baseDelayMs = 100, timeoutMs = FETCH_TIMEOUT_MS, onError, skipJSONL = false, headersOverride = undefined, exactEndpoint = false, signal = "traces", sanitize = sanitizeOTLPPayload } = {}
-) {
+async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 100, skipJSONL = false, headersOverride = undefined, exactEndpoint = false, signal = "traces", sanitize = sanitizeOTLPPayload } = {}) {
   if (signal === "metrics" && process.env.GH_AW_OTEL_METRICS !== "true") {
     return false;
   }
@@ -1521,7 +1499,7 @@ async function sendOTLPSpan(
       throw new Error(`Unsupported OTLP ${signal} protocol; use http/json or http/protobuf`);
     }
   } catch (err) {
-    const reason = onError ? "encoding failed" : getErrorMessage(err);
+    const reason = getErrorMessage(err);
     console.warn(`OTLP export encoding failed: ${reason}`);
     recordOTLPExportError({ endpoint, reason });
     return false;
@@ -1537,13 +1515,13 @@ async function sendOTLPSpan(
     }
     try {
       const response = hasProxyConfigured(endpoint)
-        ? sendOTLPViaCurl(url, headers, sanitizedBody, !rejectRedirects, Math.min(timeoutMs, 15000))
+        ? sendOTLPViaCurl(url, headers, sanitizedBody, !rejectRedirects)
         : await fetch(url, {
             method: "POST",
             headers,
             body: sanitizedBody,
             redirect: rejectRedirects ? "error" : "follow",
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           });
       if (response.ok) {
         let diagnostic;
@@ -1556,13 +1534,12 @@ async function sendOTLPSpan(
           diagnostic = unavailableOTLPResponse(signal);
         }
         if (diagnostic.reason) {
-          const reason = onError ? "collector response reported an export issue" : diagnostic.reason;
-          console.warn(reason);
-          if (diagnostic.error) recordOTLPExportError({ endpoint, status: response.status, reason });
+          console.warn(diagnostic.reason);
+          if (diagnostic.error) recordOTLPExportError({ endpoint, status: response.status, reason: diagnostic.reason });
         }
         return diagnostic.error !== true;
       }
-      const reason = onError ? `HTTP ${response.status}` : getOTLPExportFailureReason(response);
+      const reason = getOTLPExportFailureReason(response);
       const msg = formatOTLPExportFailureMessage(response, reason);
       if (response.status === 401 || response.status === 403) {
         console.warn(`OTLP export authorization failed: ${msg}. Check this collector's configured authorization header and write permissions; unchanged credentials will not be retried.`);
@@ -1586,7 +1563,7 @@ async function sendOTLPSpan(
         });
       }
     } catch (err) {
-      const msg = onError ? "export failed" : getErrorMessage(err);
+      const msg = getErrorMessage(err);
       const cause = err && typeof err === "object" ? err.cause : undefined;
       const redirectError = cause && typeof cause === "object" && (cause.code === "ERR_INVALID_REDIRECT" || /^(?:unexpected redirect|redirect mode is error)$/i.test(cause.message || ""));
       if (rejectRedirects && redirectError) {
@@ -3030,7 +3007,7 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   // which may have downloaded the agent artifact.
   attributes.push(...graderTelemetry.attributes);
   attributes.push(...evalTelemetry.attributes);
-  // Emit selection provenance and adaptive routing telemetry exclusively on the agent job's
+  // Emit selection provenance and routing-learning telemetry exclusively on the agent job's
   // conclusion span so neither duplicates onto the dedicated agent span and provenance still
   // lands when optional runner routing status is absent.
   const selectionProvenance = jobName === "agent" ? resolveRoutingSelectionProvenance({ ghAwDir: getGhAwPath("") }) : null;
@@ -3040,12 +3017,13 @@ async function sendJobConclusionSpan(spanName, options = {}) {
       attributes.push(buildAttr("gh-aw.model_routing.fallback_reason", selectionProvenance.fallback_reason));
     }
   }
-  const adaptiveRoutingTelemetry = jobName === "agent" ? resolveAdaptiveRoutingTelemetry({ ghAwDir: getGhAwPath("") }) : null;
-  if (adaptiveRoutingTelemetry) {
-    attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_EXPLORE_REASON, adaptiveRoutingTelemetry.explore_reason));
-    if (adaptiveRoutingTelemetry.role) attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_ROLE, adaptiveRoutingTelemetry.role));
-    if (adaptiveRoutingTelemetry.reason) attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_REASON, adaptiveRoutingTelemetry.reason));
-    if (typeof adaptiveRoutingTelemetry.selection_differs === "boolean") attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_SELECTION_DIFFERS, adaptiveRoutingTelemetry.selection_differs));
+  const routingLearningTelemetry = jobName === "agent" ? resolveRoutingLearningTelemetry({ ghAwDir: getGhAwPath("") }) : null;
+  if (routingLearningTelemetry) {
+    if (routingLearningTelemetry.mode) attributes.push(buildAttr("gh-aw.model_routing.learning.mode", routingLearningTelemetry.mode));
+    if (routingLearningTelemetry.role) attributes.push(buildAttr("gh-aw.model_routing.learning.role", routingLearningTelemetry.role));
+    if (routingLearningTelemetry.reason) attributes.push(buildAttr("gh-aw.model_routing.learning.reason", routingLearningTelemetry.reason));
+    if (typeof routingLearningTelemetry.selection_differs === "boolean") attributes.push(buildAttr("gh-aw.model_routing.learning.selection_differs", routingLearningTelemetry.selection_differs));
+    if (routingLearningTelemetry.explore_reason) attributes.push(buildAttr("gh-aw.model_routing.learning.explore_reason", routingLearningTelemetry.explore_reason));
   }
 
   // Only attach token-usage attributes to jobs that actually executed model usage.

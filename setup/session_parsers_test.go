@@ -3,22 +3,18 @@ package setup
 import (
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"regexp"
 	"testing"
 
-	"github.com/github/gh-aw/pkg/nodejs"
-	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/stretchr/testify/require"
 )
 
 func TestSessionParserSourcesIncludeLocalDependencies(t *testing.T) {
 	t.Parallel()
-	// The staged blob reader is spawned, so require() dependency scanning misses it.
-	_, err := SessionParserSources.ReadFile("js/staged_blob_reader.cjs")
-	require.NoError(t, err)
 	localRequire := regexp.MustCompile(`require\(["'](\./[^"']+\.(?:cjs|json))["']\)`)
-	err = fs.WalkDir(SessionParserSources, "js", func(name string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(SessionParserSources, "js", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -39,16 +35,44 @@ func TestSessionParserSourcesIncludeLocalDependencies(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSessionParserSourcesLoadLogParserBootstrap(t *testing.T) {
+func TestSessionParserSourcesLoadQueueGitTransport(t *testing.T) {
 	t.Parallel()
-	if _, err := nodejs.Executable(); err != nil {
+	node, err := exec.LookPath("node")
+	if err != nil {
 		t.Skip("node is required to load embedded JavaScript sources")
 	}
 
 	bundleDir := t.TempDir()
 	require.NoError(t, os.CopyFS(bundleDir, SessionParserSources))
 
-	cmd := nodejstest.Command(t, nodejstest.Fixture(t, "session_parsers_session_parser_sources_load_log_parser_bootstrap.cjs"))
+	cmd := exec.Command(node, "-e", `
+		const assert = require("node:assert/strict");
+		const transport = require("./js/work_queue_git_transport.cjs");
+		const objects = require("./js/work_queue_git_objects.cjs");
+		assert.equal(typeof transport.createGitLedgerClient, "function");
+		assert.equal(typeof objects.createQueueGitObjectReader, "function");
+	`)
+	cmd.Dir = bundleDir
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+}
+
+func TestSessionParserSourcesLoadLogParserBootstrap(t *testing.T) {
+	t.Parallel()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is required to load embedded JavaScript sources")
+	}
+
+	bundleDir := t.TempDir()
+	require.NoError(t, os.CopyFS(bundleDir, SessionParserSources))
+
+	cmd := exec.Command(node, "-e", `
+		const assert = require("node:assert/strict");
+		const bootstrap = require("./js/log_parser_bootstrap.cjs");
+		assert.equal(typeof bootstrap.runLogParser, "function");
+		assert.equal(typeof bootstrap.readCopilotSessions, "function");
+	`)
 	cmd.Dir = bundleDir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -56,14 +80,20 @@ func TestSessionParserSourcesLoadLogParserBootstrap(t *testing.T) {
 
 func TestSessionParserSourcesLoadSchemaValidation(t *testing.T) {
 	t.Parallel()
-	if _, err := nodejs.Executable(); err != nil {
+	node, err := exec.LookPath("node")
+	if err != nil {
 		t.Skip("node is required to load embedded JavaScript sources")
 	}
 
 	bundleDir := t.TempDir()
 	require.NoError(t, os.CopyFS(bundleDir, SessionParserSources))
 
-	cmd := nodejstest.Command(t, nodejstest.Fixture(t, "session_parsers_session_parser_sources_load_schema_validation.cjs"))
+	cmd := exec.Command(node, "-e", `
+		const assert = require("node:assert/strict");
+		const { validateValueAgainstSchema } = require("./js/schema-validation.cjs");
+		assert.equal(validateValueAgainstSchema(1, { type: "integer" }), null);
+		assert.notEqual(validateValueAgainstSchema("1", { type: "integer" }), null);
+	`)
 	cmd.Dir = bundleDir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)

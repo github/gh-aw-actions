@@ -59,7 +59,6 @@ const SUGGESTION_MATRIX_CELL_BUDGET = 65536;
  * @property {string} description - Tool description
  * @property {Object} inputSchema - JSON Schema for tool inputs
  * @property {Function} [handler] - Tool handler function
- * @property {(args: any, validationError: any) => string | undefined} [schemaValidationError] - Optional tool-specific guidance for schema validation failures
  * @property {string} [handlerPath] - Optional file path to handler module (original path from config)
  * @property {number} [timeout] - Timeout in seconds for tool execution (default: 60)
  * @property {string[]} [dependencies] - Runtime dependencies to install before first invocation
@@ -828,10 +827,9 @@ async function handleRequest(server, request, defaultHandler) {
 
       const schemaValidationError = validateArgumentsAgainstSchema(args, tool.inputSchema);
       if (schemaValidationError) {
-        const detailedError = tool.schemaValidationError?.(args, schemaValidationError);
         throw {
           code: -32602,
-          message: detailedError || formatSchemaValidationError(name, args, schemaValidationError, tool.inputSchema),
+          message: formatSchemaValidationError(name, args, schemaValidationError, tool.inputSchema),
         };
       }
 
@@ -1013,8 +1011,7 @@ async function handleMessage(server, req, defaultHandler) {
 
       const schemaValidationError = validateArgumentsAgainstSchema(args, tool.inputSchema);
       if (schemaValidationError) {
-        const detailedError = tool.schemaValidationError?.(args, schemaValidationError);
-        server.replyError(id, -32602, detailedError || formatSchemaValidationError(name, args, schemaValidationError, tool.inputSchema));
+        server.replyError(id, -32602, formatSchemaValidationError(name, args, schemaValidationError, tool.inputSchema));
         return;
       }
 
@@ -1070,7 +1067,7 @@ async function processReadBuffer(server, defaultHandler) {
       if (!message) {
         break;
       }
-      server.debug(`recv: ${server.serverInfo.name === "safeoutputs" ? message.method : JSON.stringify(message)}`);
+      server.debug(`recv: ${JSON.stringify(message)}`);
       await handleMessage(server, message, defaultHandler);
     } catch (error) {
       // For parse errors, we can't know the request id, so we shouldn't send a response

@@ -27,8 +27,6 @@ const TMP_GH_AW_PATH = "/tmp/gh-aw";
  */
 const GITHUB_API_VERSION = "2026-03-10";
 
-const PR_HEAD_BASE_REF = "refs/remotes/origin/pr-head";
-
 // ---------------------------------------------------------------------------
 // GitHub reviewer bot
 // ---------------------------------------------------------------------------
@@ -154,17 +152,18 @@ const OTEL_JSONL_PATH = `${TMP_GH_AW_PATH}/otel.jsonl`;
 const GITHUB_RATE_LIMITS_JSONL_PATH = `${TMP_GH_AW_PATH}/github_rate_limits.jsonl`;
 
 /**
- * Filename of the local threat detection diagnostic log. Bundled detection
- * emits THREAT_DETECTION_STATUS markers; custom-only scanners can emit
- * THREAT_DETECTION_RESULT verdicts. Raw logs are not uploaded.
+ * Filename of the threat detection log written by the detection engine via tee.
+ * The detection copilot's stdout (containing THREAT_DETECTION_RESULT) is piped
+ * through `tee -a` to this file inside the threat-detection directory.
  * @type {string}
  */
 const DETECTION_LOG_FILENAME = "detection.log";
 
 /**
- * Filename of the structured threat detection verdict. Bundled detection
- * publishes validated report files; custom-only scanners can write this result
- * directly. The custom-only parser prefers this file over a log verdict.
+ * Filename of the structured threat detection result written by the Codex engine
+ * via `--output-last-message`. When present, the parser reads this file directly
+ * instead of scraping the detection log, eliminating false parse_error warnings
+ * caused by noisy SSE/tracing output in the log stream.
  * @type {string}
  */
 const DETECTION_RESULT_FILENAME = "detection_result.json";
@@ -215,7 +214,6 @@ module.exports = {
   AGENT_OUTPUT_FILENAME,
   TMP_GH_AW_PATH,
   GITHUB_API_VERSION,
-  PR_HEAD_BASE_REF,
   COPILOT_REVIEWER_BOT,
   COPILOT_REVIEWER_BOT_ID,
   FAQ_CREATE_PR_PERMISSIONS_URL,

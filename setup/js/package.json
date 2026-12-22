@@ -47,6 +47,7 @@
     "test": "npm run typecheck && npm run schema:session:check && vitest run --no-file-parallelism",
     "test:js": "vitest run",
     "test:js-impacted": "node scripts/run_impacted_tests.mjs",
+    "test:work-queue-performance": "vitest run --no-file-parallelism --silent=false work_queue_git_transport.test.cjs work_queue_performance.test.cjs work_queue_control_performance.test.cjs work_queue_live_performance.test.cjs",
     "test:js-integration-live-api": "vitest run --config vitest.integration.config.mjs --no-file-parallelism",
     "test:js-integration-artifact": "vitest run --config vitest.artifact-integration.config.mjs --no-file-parallelism",
     "test:js-watch": "vitest",
@@ -54,7 +55,7 @@
     "format:cjs": "npx prettier --write '**/*.cjs' '**/*.ts' '**/*.json' --ignore-path ../../../.prettierignore",
     "lint:cjs": "npx prettier --check '**/*.cjs' '**/*.ts' '**/*.json' --ignore-path ../../../.prettierignore",
     "format:schema": "npx prettier --write ../../../pkg/workflow/schemas/github-workflow.json --ignore-path /dev/null",
-    "format:pkg-json": "npx prettier --write '../../../**/*.json' --ignore-path ../../../.prettierignore",
-    "check:pkg-json": "npx prettier --check '../../../**/*.json' --ignore-path ../../../.prettierignore"
+    "format:pkg-json": "npx prettier --write '../../../**/*.json' '!../../../pkg/workflow/js/**/*.json' --ignore-path ../../../.prettierignore",
+    "check:pkg-json": "npx prettier --check '../../../**/*.json' '!../../../pkg/workflow/js/**/*.json' --ignore-path ../../../.prettierignore"
   }
 }

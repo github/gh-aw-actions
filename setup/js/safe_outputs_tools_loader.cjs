@@ -3,7 +3,6 @@
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { ERR_SYSTEM, ERR_SAFE_OUTPUT_TOOL_COPY_FAILED } = require("./error_codes.cjs");
 const { validateTargetRepo, parseAllowedRepos, getDefaultTargetRepo } = require("./repo_helpers.cjs");
-const { parseAllowedBranchPatterns } = require("./safe_output_helpers.cjs");
 const { normalizeSafeOutputName, normalizeSafeOutputConfig } = require("./safe_output_names.cjs");
 const { addDependencySchema, createSubmissionTracker } = require("./safe_output_submission.cjs");
 
@@ -189,7 +188,6 @@ function attachHandlers(tools, handlers, logger) {
     submit_pull_request_review: handlers.submitPullRequestReviewHandler,
     dismiss_pull_request_review: handlers.dismissPullRequestReviewHandler,
     update_issue: handlers.updateIssueHandler,
-    create_issue_artifact: handlers.createIssueArtifactHandler,
     update_pull_request: handlers.updatePullRequestHandler,
     close_pull_request: handlers.closePullRequestHandler,
     merge_pull_request: handlers.mergePullRequestHandler,
@@ -223,11 +221,8 @@ function attachHandlers(tools, handlers, logger) {
     if (hasValidWorkflowMetadataName(tool._workflow_name)) {
       // Create a custom handler that wraps args in inputs and adds workflow_name
       const workflowName = tool._workflow_name.trim();
-      const refParameter = tool._dispatch_ref_parameter ?? "ref";
       tool.handler = args => {
-        const { "depends-on": dependency, ...inputs } = args ?? {};
-        const ref = refParameter ? inputs[refParameter] : undefined;
-        if (refParameter) delete inputs[refParameter];
+        const { ref, "depends-on": dependency, ...inputs } = args ?? {};
         // Wrap workflow inputs in inputs and pass dispatch ref as top-level field
         return handlers.defaultHandler("dispatch_workflow")({
           ...(ref && { ref }),
@@ -311,6 +306,7 @@ function registerPredefinedTools(server, tools, config, registerTool, normalizeT
       let toolToRegister = tool;
       const safetyWarning = toolSafetyWarnings[normalizedToolName];
       const isCreatePullRequestTool = normalizedToolName === "create_pull_request" && config.create_pull_request;
+      // Enrich create_pull_request tool description when target-repo is configured
       if (safetyWarning || isCreatePullRequestTool) {
         // The handler is a function and cannot be structurally cloned, so it is
         // separated out and re-attached to the clone below.
@@ -328,11 +324,6 @@ function registerPredefinedTools(server, tools, config, registerTool, normalizeT
         }
       }
       if (isCreatePullRequestTool) {
-        const allowedBranches = parseAllowedBranchPatterns(config.create_pull_request.allowed_branches);
-        const branch = toolToRegister.inputSchema?.properties?.branch;
-        if (allowedBranches.length > 0 && branch) {
-          branch.description += ` Allowed patterns: ${allowedBranches.join(", ")}.`;
-        }
         const targetRepo = config.create_pull_request["target-repo"];
         if (targetRepo) {
           // Validate the configured target-repo against the allowed-repos list

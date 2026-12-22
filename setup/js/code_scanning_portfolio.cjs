@@ -1,9 +1,8 @@
 // @ts-check
 "use strict";
 
-const { canonicalBytes, digest } = require("./strict_json.cjs");
-// The queue's bound on one Work payload (pkg/workqueue limits.go PayloadBytes).
-const PAYLOAD_BYTES = 16 * 1024;
+const { canonicalBytes, digest } = require("./work_queue_codec.cjs");
+const { PAYLOAD_BYTES } = require("./work_queue_limits.cjs");
 
 const POOL = "code-scanning";
 const WORKER = "code-scanning-fixer-worker";
@@ -270,6 +269,7 @@ function clusterNode(members, repository, repositoryId) {
     node_key: digest({ alerts: members.map(member => [member.number, member.fingerprint]), after: [...new Set(members.flatMap(member => member.prior))].sort() }),
     pool: POOL,
     priority: isAIScan(lead.alert) ? 1 : 7 - Math.max(2, severityRank(lead.alert)),
+    fairness_key: "",
     worker_profile: WORKER,
     payload: clusterPayload(members, repository, repositoryId),
     depends_on: [],
@@ -281,8 +281,8 @@ function clusterNode(members, repository, repositoryId) {
  * @param {any} work
  */
 function storedDefinition(work) {
-  const { graph_id, node_key, pool, priority, worker_profile, payload, depends_on } = work;
-  return { graph_id, node_key, pool, priority, worker_profile, payload, depends_on };
+  const { graph_id, node_key, pool, priority, fairness_key, worker_profile, payload, depends_on } = work;
+  return { graph_id, node_key, pool, priority, fairness_key, worker_profile, payload, depends_on };
 }
 
 /**

@@ -47,8 +47,6 @@ require(path.join(__dirname, "shim.cjs"));
  * @property {boolean} [isError]      - When `true`, the span status is set to ERROR (code 2).
  * @property {string}  [errorMessage] - Human-readable status message included when `isError` is `true`.
  * @property {() => void} [onError] - Report export failures without exposing exporter diagnostics.
- * @property {number} [timeoutMs] - Limit each export attempt.
- * @property {number} [maxRetries] - Maximum export retries.
  */
 
 /**
@@ -162,11 +160,11 @@ async function logSpan(toolName, attributes = {}, options = {}) {
     // otherwise fan out to all configured endpoints concurrently.
     if (options.endpoint) {
       const { sendOTLPSpan } = require(path.join(__dirname, "send_otlp_span.cjs"));
-      await sendOTLPSpan(options.endpoint, payload, { skipJSONL: true, timeoutMs: options.timeoutMs, maxRetries: options.maxRetries, onError: options.onError });
+      await sendOTLPSpan(options.endpoint, payload, { skipJSONL: true });
     } else {
       const endpoints = parseOTLPEndpoints();
       if (endpoints.length > 0) {
-        await sendOTLPToAllEndpoints(endpoints, payload, { skipJSONL: true, timeoutMs: options.timeoutMs, maxRetries: options.maxRetries, onError: options.onError });
+        await sendOTLPToAllEndpoints(endpoints, payload, { skipJSONL: true });
       }
     }
   } catch (err) {

@@ -1109,7 +1109,6 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
 
       let itemId;
       let resolvedTemporaryId = temporaryId;
-      let resolvedByTitle = false;
 
       // Mode 1: Update existing draft via draft_issue_id
       if (draftIssueId) {
@@ -1130,7 +1129,6 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
 
             if (existingDraftItem) {
               itemId = existingDraftItem.id;
-              resolvedByTitle = true;
               core.info(`✓ Found draft issue "${draftTitle}" by title fallback`);
             } else {
               throw new Error(`${ERR_NOT_FOUND}: draft_issue_id "${draftIssueId}" not found in temporary ID map and no draft with title "${draftTitle}" found`);
@@ -1151,7 +1149,6 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
 
         if (existingDraftItem) {
           itemId = existingDraftItem.id;
-          resolvedByTitle = true;
           core.info(`✓ Found existing draft issue "${draftTitle}" - updating fields instead of creating duplicate`);
         } else {
           const result = await github.graphql(
@@ -1183,12 +1180,6 @@ async function updateProject(output, temporaryIdMap = new Map(), githubClient = 
       const resolvedFields1 = resolveFieldsObject(output.fields);
       if (resolvedFields1 && Object.keys(resolvedFields1).length > 0) {
         await applyFieldUpdates(github, projectId, itemId, resolvedFields1);
-      }
-
-      // Register title-resolved IDs only after field updates succeed.
-      if (resolvedByTitle && resolvedTemporaryId) {
-        temporaryIdMap.set(resolvedTemporaryId, { ...temporaryIdMap.get(resolvedTemporaryId), draftItemId: itemId });
-        core.info(`✓ Stored temporary_id mapping: ${resolvedTemporaryId} -> ${itemId}`);
       }
 
       core.setOutput("item-id", itemId);

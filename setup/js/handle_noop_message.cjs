@@ -149,14 +149,7 @@ async function createAgentRunsIssue() {
       type: "report",
       title: parentTitle,
       agentTainted: false,
-      children: [
-        ...parseReportMarkdown(parentBodyContent, { agentTainted: false, allowMetadata: true }),
-        {
-          type: "expiration",
-          expiresAt: new Date(Date.now() + 24 * 30 * 60 * 60 * 1000).toISOString(),
-          agentTainted: false,
-        },
-      ],
+      children: [...parseReportMarkdown(parentBodyContent, { agentTainted: false }), { type: "expiration", expiresAt: new Date(Date.now() + 24 * 30 * 60 * 60 * 1000).toISOString(), agentTainted: false }],
     }
   );
 

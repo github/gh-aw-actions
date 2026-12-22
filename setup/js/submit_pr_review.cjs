@@ -226,7 +226,7 @@ async function main(config = {}) {
     }
 
     core.info(`Setting review metadata for ${repo}#${prNum}: event=${event}, bodyLength=${body.length}`);
-    buffer.setReviewMetadata(body, event, githubClient);
+    buffer.setReviewMetadata(body, event);
     reviewTargets.add(reviewTarget);
 
     if (!buffer.getReviewContext()) {
@@ -260,7 +260,7 @@ async function main(config = {}) {
       if (filterResult) return filterResult;
     }
 
-    buffer.setReviewMetadata(body, event, githubClient);
+    buffer.setReviewMetadata(body, event);
 
     if (!buffer.getReviewContext()) {
       const targetResult = resolveTarget({
@@ -309,15 +309,12 @@ async function main(config = {}) {
     const usePayloadPR = payloadPR && payloadPR.number === prNum && payloadPR.head?.sha && repo === `${context.repo.owner}/${context.repo.repo}`;
 
     if (usePayloadPR) {
-      buffer.setReviewContext(
-        {
-          repo,
-          repoParts,
-          pullRequestNumber: payloadPR.number,
-          pullRequest: payloadPR,
-        },
-        githubClient
-      );
+      buffer.setReviewContext({
+        repo,
+        repoParts,
+        pullRequestNumber: payloadPR.number,
+        pullRequest: payloadPR,
+      });
       core.info(`Set review context from triggering PR: ${repo}#${payloadPR.number}`);
     } else {
       try {
@@ -327,15 +324,12 @@ async function main(config = {}) {
           pull_number: prNum,
         });
         if (fetchedPR?.head?.sha) {
-          buffer.setReviewContext(
-            {
-              repo,
-              repoParts,
-              pullRequestNumber: fetchedPR.number,
-              pullRequest: fetchedPR,
-            },
-            githubClient
-          );
+          buffer.setReviewContext({
+            repo,
+            repoParts,
+            pullRequestNumber: fetchedPR.number,
+            pullRequest: fetchedPR,
+          });
           core.info(`Set review context from target: ${repo}#${fetchedPR.number}`);
         } else {
           core.warning("Fetched PR missing head.sha - cannot set review context");

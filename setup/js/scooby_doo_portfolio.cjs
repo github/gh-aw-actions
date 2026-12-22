@@ -1,7 +1,7 @@
 // @ts-check
 "use strict";
 
-const { digest } = require("./strict_json.cjs");
+const { digest } = require("./work_queue_codec.cjs");
 
 const POOL = "scooby-doo";
 const WORKER = "scooby-doo-worker";
@@ -443,8 +443,8 @@ async function searchCandidateIssues(github, core, { owner, repo }) {
  * @param {any} work
  */
 function storedDefinition(work) {
-  const { graph_id, node_key, pool, priority, worker_profile, payload, depends_on, subject } = work;
-  return { graph_id, node_key, pool, priority, worker_profile, payload, depends_on, ...(subject === undefined ? {} : { subject }) };
+  const { graph_id, node_key, pool, priority, fairness_key, worker_profile, payload, depends_on, subject } = work;
+  return { graph_id, node_key, pool, priority, fairness_key, worker_profile, payload, depends_on, ...(subject === undefined ? {} : { subject }) };
 }
 
 /** @param {Candidate} candidate */
@@ -467,6 +467,7 @@ function issueNode(candidate, prior, repository, repositoryId) {
     node_key: digest({ after: [...prior].sort() }),
     pool: POOL,
     priority: priorityOf(candidate),
+    fairness_key: "",
     worker_profile: WORKER,
     payload: {
       title: truncate(`Assign Copilot to issue #${number}: ${title}`, TITLE_LENGTH),

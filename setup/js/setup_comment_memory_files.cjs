@@ -7,7 +7,6 @@ const path = require("path");
 const { ERR_VALIDATION, ERR_SYSTEM } = require("./error_codes.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { parseAllowedRepos, validateTargetRepo } = require("./repo_helpers.cjs");
-const { readInboundAwContext } = require("./aw_context.cjs");
 const {
   COMMENT_MEMORY_DIR,
   COMMENT_MEMORY_MAX_SCAN_PAGES,
@@ -41,18 +40,12 @@ function getCommentMemoryConfig(config) {
 
 function resolveTargetNumber(commentMemoryConfig) {
   const target = String(commentMemoryConfig?.target || "triggering").trim();
-  if (target === "triggering" || target === "*") {
-    const number = context.payload.issue?.number || context.payload.pull_request?.number;
-    if (number) return number;
-    if (context.eventName === "workflow_dispatch" || context.eventName === "repository_dispatch") {
-      const inbound = readInboundAwContext(context.payload);
-      const rawNumber = inbound?.item_number;
-      const itemNumber = typeof rawNumber === "number" || (typeof rawNumber === "string" && /^[1-9]\d*$/.test(rawNumber)) ? Number(rawNumber) : NaN;
-      if ((inbound?.item_type === "issue" || inbound?.item_type === "pull_request") && Number.isSafeInteger(itemNumber) && itemNumber > 0) {
-        return itemNumber;
-      }
-    }
-    return null;
+  if (target === "triggering") {
+    return context.payload.issue?.number || context.payload.pull_request?.number || null;
+  }
+
+  if (target === "*") {
+    return context.payload.issue?.number || context.payload.pull_request?.number || null;
   }
 
   const parsed = parseInt(target, 10);
@@ -248,7 +241,7 @@ async function main() {
 
   try {
     const files = await collectCommentMemoryFiles(github, commentMemoryConfig);
-    if (!process.env.GH_AW_SYSTEM_PROMPT_MODE) injectCommentMemoryPrompt(files);
+    injectCommentMemoryPrompt(files);
   } catch (error) {
     core.warning(`comment_memory setup: failed to prepare comment-memory files: ${getErrorMessage(error)}`);
   }

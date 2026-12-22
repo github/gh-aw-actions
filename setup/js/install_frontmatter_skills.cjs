@@ -3,7 +3,6 @@
 
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
 const crypto = require("crypto");
 const { getErrorMessage } = require("./error_helpers.cjs");
 
@@ -210,24 +209,18 @@ async function main(options = {}) {
 
   for (const skillSpec of skills) {
     core.info(`Installing skill reference: ${skillSpec}`);
-    let installRoot;
+    const command = buildSkillInstallCommand(skillSpec, skillsDst, skillInstallAgent);
+    const before = skillDigests(skillsDst);
     let installed = false;
     try {
-      installRoot = fs.mkdtempSync(path.join(os.tmpdir(), `gh-aw-skill-install-${path.basename(skillsDst)}-`));
-      const command = buildSkillInstallCommand(skillSpec, installRoot, skillInstallAgent);
       await exec.exec("gh", command.args);
       installed = true;
-      const installedSkills = Object.entries(skillDigests(installRoot));
-      for (const [name] of installedSkills) {
-        const source = path.join(installRoot, name);
-        const destination = path.join(skillsDst, name);
-        fs.rmSync(destination, { recursive: true, force: true });
-        fs.cpSync(source, destination, { recursive: true, force: true });
-      }
-      if (installedSkills.length) {
+      const after = skillDigests(skillsDst);
+      const changed = Object.entries(after).filter(([name, digest]) => digest !== before[name]);
+      if (changed.length) {
         const history = fs.existsSync(SKILL_INSTALL_HISTORY_FILE) ? JSON.parse(fs.readFileSync(SKILL_INSTALL_HISTORY_FILE, "utf8")) : [];
         if (!Array.isArray(history)) throw new Error("Invalid skill installation history");
-        for (const [name, digest] of installedSkills) history.push({ name, digest: `sha256:${digest}`, source: `frontmatter-${process.env.GH_AW_SKILL_INSTALL_INDEX || "unknown"}` });
+        for (const [name, digest] of changed) history.push({ name, digest: `sha256:${digest}`, source: `frontmatter-${process.env.GH_AW_SKILL_INSTALL_INDEX || "unknown"}` });
         fs.writeFileSync(SKILL_INSTALL_HISTORY_FILE, JSON.stringify(history));
       }
     } catch (err) {
@@ -236,14 +229,6 @@ async function main(options = {}) {
       failures.push({ skill: skillSpec, error: errorMessage });
       appendSkillInstallFailure(skillSpec, errorMessage);
       if (installed) throw err;
-    } finally {
-      if (installRoot) {
-        try {
-          fs.rmSync(installRoot, { recursive: true, force: true });
-        } catch (err) {
-          core.warning(`Could not remove temporary skill installation directory ${installRoot}: ${getErrorMessage(err)}`);
-        }
-      }
     }
   }
 

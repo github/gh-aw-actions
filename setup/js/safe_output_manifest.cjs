@@ -5,10 +5,10 @@ const fs = require("fs");
 const nodePath = require("path");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { ERR_SYSTEM } = require("./error_codes.cjs");
-const { buildSafeOutputExecutions, projectSafeOutputData, projectPullRequestArtifact, projectPullRequestArtifactResults, canonicalSafeOutputUrl } = require("./safe_output_execution.cjs");
+const { buildSafeOutputExecutions, projectSafeOutputData } = require("./safe_output_execution.cjs");
 const { MANIFEST_FILE_PATH, TEMPORARY_ID_MAP_FILE_PATH, SAFE_OUTPUT_ERRORS_FILE_PATH } = require("./constants.cjs");
 const { redactArtifactContent, extractMCPGatewayTokens, MCP_GATEWAY_CONFIG_PATHS } = require("./redact_secrets.cjs");
-const { currentClaimHandle, claimArtifactPath, claimIdentity, assertClaimIdentity, assertClaimArtifactDirectory, assertClaimArtifactFile } = require("./work_queue_client.cjs");
+const { currentClaimHandle, claimArtifactPath, claimIdentity, assertClaimIdentity, assertClaimArtifactDirectory, assertClaimArtifactFile } = require("./work_queue_claim_scope.cjs");
 
 const SAFE_OUTPUT_EXECUTIONS_FILE_NAME = "safe-output-executions.jsonl";
 const MERGE_DECISIONS_FILE_NAME = "merge-pull-request-decisions.jsonl";
@@ -226,7 +226,6 @@ const CREATE_ITEM_TYPES = new Set([
   "add_comment",
   "create_discussion",
   "create_pull_request",
-  "create_pull_request_artifact",
   "create_project",
   "create_project_status_update",
   "create_pull_request_review_comment",
@@ -261,8 +260,6 @@ const NOT_LOGGED_TYPES = new Set(["noop", "report_missing_tool", "report_missing
  * @property {string} [provider] - Backing service (for example github, jira, or linear)
  * @property {string|number} [id] - Provider-specific database or node ID
  * @property {string} [identifier] - Provider-specific human-readable identifier
- * @property {import("./types/unified_session").PullRequestArtifactEvidence} [artifact]
- * @property {Array<{name?: string, success: boolean, url?: string, number?: number, error?: string}>} [artifacts]
  * @property {Object} [target] - Entity associated with this operation
  * @property {Array<{name: string, database_id?: number, node_id?: string}>} [labels] - Labels added by this operation
  * @property {string} [temporaryId] - Temporary ID assigned to this item, if any
@@ -275,7 +272,6 @@ const NOT_LOGGED_TYPES = new Set(["noop", "report_missing_tool", "report_missing
  * @property {Object} [after_state] - Execution-time state snapshot captured after mutation
  * @property {string[]} [labelsAdded] - Labels added by add_labels handler
  * @property {string[]} [labelsSuggested] - Labels suggested but not applied by add_labels handler
- * @property {string[]} [labelsBefore]
  * @property {string} timestamp - ISO 8601 timestamp of creation
  */
 
@@ -324,7 +320,7 @@ function createManifestLogger(manifestFile = MANIFEST_FILE_PATH) {
   /**
    * Log an executed safe output item to the manifest file.
    *
-   * @param {Omit<ManifestEntry, "timestamp">} item - Executed item details
+   * @param {{type: string, status?: "success", url?: string, number?: number, repo?: string, provider?: string, id?: string|number, identifier?: string, target?: Object, labels?: Array<{name: string, database_id?: number, node_id?: string}>, temporaryId?: string, head_repo?: string, commit_sha?: string, head_sha?: string, revision_status?: "confirmed"|"unavailable", metadata?: Record<string, any>, before_state?: Object, after_state?: Object, labelsAdded?: string[], labelsSuggested?: string[], labelsBefore?: string[]}} item - Executed item details
    */
   return function logCreatedItem(item) {
     if (identity) assertClaimIdentity(identity);
@@ -342,8 +338,6 @@ function createManifestLogger(manifestFile = MANIFEST_FILE_PATH) {
       ...(item.provider ? { provider: item.provider } : {}),
       ...(item.id != null ? { id: item.id } : {}),
       ...(item.identifier ? { identifier: item.identifier } : {}),
-      ...(item.type === "create_pull_request_artifact" ? { artifact: projectPullRequestArtifact(item.artifact) } : {}),
-      ...(Array.isArray(item.artifacts) ? { artifacts: projectPullRequestArtifactResults(item.artifacts) } : {}),
       ...(item.target ? { target: item.target } : {}),
       ...(Array.isArray(item.labels) ? { labels: item.labels } : {}),
       ...(item.temporaryId ? { temporaryId: item.temporaryId } : {}),
@@ -418,7 +412,7 @@ function ensureManifestExists(manifestFile = MANIFEST_FILE_PATH) {
  *
  * @param {string} type - The handler type (e.g., "create_issue")
  * @param {any} result - The handler result object
- * @returns {Omit<ManifestEntry, "timestamp"> | null}
+ * @returns {{type: string, status?: "success", url?: string, number?: number, repo?: string, provider?: string, id?: string|number, identifier?: string, target?: Object, labels?: Array<{name: string, database_id?: number, node_id?: string}>, temporaryId?: string, head_repo?: string, commit_sha?: string, head_sha?: string, revision_status?: "confirmed"|"unavailable", metadata?: Record<string, any>, before_state?: Object, after_state?: Object, labelsAdded?: string[], labelsSuggested?: string[], labelsBefore?: string[]}|null}
  */
 function extractCreatedItemFromResult(type, result) {
   if (!result || typeof result !== "object" || NOT_LOGGED_TYPES.has(normalizeSafeOutputName(type))) return null;
@@ -444,13 +438,6 @@ function extractCreatedItemFromResult(type, result) {
     result.delegated === true
   )
     return null;
-
-  if (type === "create_pull_request_artifact") {
-    const artifact = projectPullRequestArtifact(result.artifact);
-    if (result.success !== true || !artifact?.identifier) return null;
-    const url = canonicalSafeOutputUrl(result.url);
-    return { type, status: "success", provider: "github", id: artifact.identifier, repo: artifact.repository, number: artifact.pull_request_number, ...(url ? { url } : {}), artifact };
-  }
 
   // Normalize URL from different result shapes (present for creation types)
   const url =
@@ -478,7 +465,6 @@ function extractCreatedItemFromResult(type, result) {
       : undefined);
   const { commitSha, headSha, headRepo, revisionStatus } = projectSafeOutputData(result, true);
   const labels = Array.isArray(result.labels) ? result.labels : Array.isArray(result.labelsAdded) ? result.labelsAdded.map(name => ({ name })) : undefined;
-  const artifacts = type === "create_pull_request" ? projectPullRequestArtifactResults(result.artifacts) : [];
   const metadata = {
     ...(result.metadata || {}),
     ...(type === "dispatch_workflow" && result.run_id != null ? { run_id: result.run_id } : {}),
@@ -502,7 +488,6 @@ function extractCreatedItemFromResult(type, result) {
     ...(identifier ? { identifier } : {}),
     ...(target ? { target } : {}),
     ...(labels ? { labels } : {}),
-    ...(artifacts.length ? { artifacts } : {}),
     ...(result.temporaryId ? { temporaryId: result.temporaryId } : {}),
     ...(headRepo ? { head_repo: headRepo } : {}),
     ...(revisionStatus && commitSha ? { commit_sha: commitSha } : {}),
@@ -564,7 +549,7 @@ function safeFailureDiagnostics(value) {
  * after redaction succeeds for Claim workers), so failures of the "Process
  * Safe Outputs" step remain diagnosable without uploading raw error text.
  *
- * @param {{status?: string, errorCode?: string, message?: string, failures?: Array<{type?: string, messageIndex?: number, errorCode?: string, error?: string, verifier?: string, diagnostics?: Record<string, boolean | number | string | string[]>}>}} report - Failure diagnostics
+ * @param {{status?: string, errorCode?: string, message?: string, failures?: Array<{type?: string, errorCode?: string, error?: string, verifier?: string, diagnostics?: Record<string, boolean | number | string | string[]>}>}} report - Failure diagnostics
  * @param {string} [filePath] - Path to the output file (defaults to SAFE_OUTPUT_ERRORS_FILE_PATH)
  */
 function writeSafeOutputErrorReport(report, filePath = SAFE_OUTPUT_ERRORS_FILE_PATH) {
@@ -581,7 +566,6 @@ function writeSafeOutputErrorReport(report, filePath = SAFE_OUTPUT_ERRORS_FILE_P
     failures: Array.isArray(report?.failures)
       ? report.failures.map(f => ({
           ...(f?.type ? { type: f.type } : {}),
-          ...(typeof f?.messageIndex === "number" && Number.isSafeInteger(f.messageIndex) && f.messageIndex >= 0 ? { messageIndex: f.messageIndex } : {}),
           ...(f?.errorCode ? { errorCode: f.errorCode } : {}),
           ...(f?.error ? { error: f.error } : {}),
           ...(typeof f?.verifier === "string" && /^[a-z0-9_.-]{1,64}$/.test(f.verifier) ? { verifier: f.verifier } : {}),

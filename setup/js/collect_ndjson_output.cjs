@@ -4,8 +4,8 @@
 const { iterateJsonlEvents } = require("./jsonl_helpers.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { repairJson, sanitizePrototypePollution } = require("./json_repair_helpers.cjs");
-const { normalizeRuntimeMessage, readClaimScopeContext, currentClaimHandle, currentClaimAssignment } = require("./work_queue_client.cjs");
-const { parseStrictJSON } = require("./strict_json.cjs");
+const { normalizeRuntimeMessage, readClaimScopeContext, currentClaimHandle, currentClaimAssignment } = require("./work_queue_claim_scope.cjs");
+const { parseStrictJSON } = require("./work_queue_codec.cjs");
 const { AGENT_OUTPUT_FILENAME, TMP_GH_AW_PATH } = require("./constants.cjs");
 const { ERR_API, ERR_PARSE } = require("./error_codes.cjs");
 const { parseIntTemplatable } = require("./templatable.cjs");
@@ -15,10 +15,8 @@ const { normalizeSafeOutputName, normalizeSafeOutputConfig } = require("./safe_o
 const { isDependencyUnsupportedType, validateSubmissionMetadata } = require("./safe_output_submission.cjs");
 const { routedRequestError } = require("./request_continuation_routes.cjs");
 const { neutralizeWorkflowCommands, safeInfo, safeWarning, safeError } = require("./sanitized_logging.cjs");
-const { validateCollectedArtifactOutput } = require("./safe_outputs_append.cjs");
 
 const MENTION_AWARE_OUTPUT_TYPES = new Set(["add_comment", "close_discussion", "create_discussion", "create_issue", "create_pull_request", "create_pull_request_review_comment", "reply_to_pull_request_review_comment"]);
-const PR_REVIEW_OUTPUT_TYPES = new Set(["create_pull_request_review_comment", "submit_pull_request_review"]);
 
 async function main() {
   try {
@@ -223,7 +221,7 @@ async function main() {
       core.info("Output file is empty");
     }
     core.info(`Raw output content length: ${outputContent.length}`);
-    safeInfo(`[INGESTION] Output file size: ${Buffer.byteLength(outputContent, "utf8")} bytes`);
+    safeInfo(`[INGESTION] First 500 chars of output: ${outputContent.substring(0, 500)}`);
     /** @type {any} */
     let expectedOutputTypes = {};
     if (safeOutputsConfig) {
@@ -253,29 +251,14 @@ async function main() {
 
     const parsedItems = [];
     const errors = collectionErrors;
-    const rejectedReviewOutputs = [];
-    let unclassifiedOutputRejected = Boolean(collectorInfrastructureCause);
     for (const record of records) {
       const i = record.lineNumber - 1;
       const line = record.rawLine.trim();
       if (line === "") continue;
-      safeInfo(`[INGESTION] Processing line ${i + 1}`);
+      safeInfo(`[INGESTION] Processing line ${i + 1}: ${line.substring(0, 200)}...`);
       let item;
       const rejectItem = (message, code = "claim_scope_invalid") => {
         errors.push(message);
-        const type = typeof item?.type === "string" ? item.type.replace(/-/g, "_") : "";
-        if (PR_REVIEW_OUTPUT_TYPES.has(type)) {
-          // Keep only target selectors, not rejected content or diagnostic text.
-          const selectors = {};
-          for (const field of ["repo", "pull_request_number", "pr_number", "pr", "pull_number"]) {
-            const value = item[field];
-            if (typeof value === "number" || (typeof value === "string" && value.length <= 256)) selectors[field] = value;
-            else if (value != null) selectors[field] = null;
-          }
-          rejectedReviewOutputs.push({ type, ...selectors });
-        } else if (!type) {
-          unclassifiedOutputRejected = true;
-        }
         if (queueScope)
           parsedItems.push({
             type: typeof item?.type === "string" ? item.type : "invalid",
@@ -417,7 +400,6 @@ async function main() {
         if (actualCount < minRequired) {
           const message = `Too few items of type '${itemType}'. Minimum required: ${minRequired}, found: ${actualCount}.`;
           errors.push(handle ? `Claim '${handle}': ${message}` : message);
-          if (PR_REVIEW_OUTPUT_TYPES.has(itemType)) unclassifiedOutputRejected = true;
           if (handle) {
             parsedItems.push({
               type: itemType,
@@ -463,8 +445,6 @@ async function main() {
     const validatedOutput = {
       items: parsedItems,
       errors: errors,
-      ...(errors.length ? { rejectedReviewOutputs } : {}),
-      ...(unclassifiedOutputRejected ? { unclassifiedOutputRejected } : {}),
       ...(collectorEmptyOutputCause ? { collectorEmptyOutputCause } : {}),
       ...(collectorFailureCause ? { collectorFailureCause } : {}),
       ...(collectorDriverExitCode !== undefined ? { collectorDriverExitCode } : {}),
@@ -475,13 +455,6 @@ async function main() {
     const path = require("path");
     const agentOutputFile = path.join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME);
     const validatedOutputJson = JSON.stringify(validatedOutput);
-    try {
-      validateCollectedArtifactOutput(validatedOutput);
-    } catch (error) {
-      // Always-run artifact uploads must not preserve a previous executable batch.
-      fs.rmSync(agentOutputFile, { force: true });
-      throw error;
-    }
     try {
       fs.mkdirSync(TMP_GH_AW_PATH, { recursive: true });
       fs.writeFileSync(agentOutputFile, validatedOutputJson, "utf8");
@@ -500,7 +473,7 @@ async function main() {
     // Check if any patch or bundle files exist for detection job conditional
     // Patches are named aw-{branch}.patch (format-patch transport, one per branch)
     // Bundles are named aw-{branch}.bundle (git bundle transport, preserves merge topology)
-    const patchDir = TMP_GH_AW_PATH;
+    const patchDir = "/tmp/gh-aw";
     let hasPatch = false;
     const patchFiles = [];
     try {
@@ -510,18 +483,6 @@ async function main() {
           if (/^aw-.+\.(patch|bundle)$/.test(entry)) {
             patchFiles.push(entry);
             hasPatch = true;
-          }
-        }
-        const claimsDir = path.join(patchDir, "claims");
-        if (fs.existsSync(claimsDir) && !fs.lstatSync(claimsDir).isSymbolicLink()) {
-          for (const claim of fs.readdirSync(claimsDir, { withFileTypes: true })) {
-            if (!claim.isDirectory() || !/^[a-f0-9]{64}$/.test(claim.name)) continue;
-            for (const entry of fs.readdirSync(path.join(claimsDir, claim.name), { withFileTypes: true })) {
-              if (entry.isFile() && /^aw-.+\.(patch|bundle)$/.test(entry.name)) {
-                patchFiles.push(`claims/${claim.name}/${entry.name}`);
-                hasPatch = true;
-              }
-            }
           }
         }
       }

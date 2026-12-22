@@ -2,12 +2,6 @@
 
 const { ERR_VALIDATION } = require("./error_codes.cjs");
 const { matchesCommandName, parseSlashCommand } = require("./slash_command_matcher.cjs");
-const { keys: wireKeys } = require("./wire_shapes.cjs");
-
-const COMMAND_FILTER_KEYS = wireKeys("workflow.WebhookCommandFilter");
-// Slash commands do not accept remove_label (label-command-only); listed explicitly
-// rather than inferred from WebhookCommandFilter required-ness.
-const SLASH_FILTER_KEYS = ["policy", "names", "events", "strategy"];
 
 const COMMAND_SOURCE_ACTIONS = {
   issues: ["opened", "edited", "reopened"],
@@ -41,7 +35,7 @@ function validGatewayCommandSubscription(subscription) {
     !filter ||
     typeof filter !== "object" ||
     Array.isArray(filter) ||
-    Object.keys(filter).some(key => !(label ? COMMAND_FILTER_KEYS : SLASH_FILTER_KEYS).includes(key)) ||
+    Object.keys(filter).some(key => !["policy", "names", "events", "strategy", ...(label ? ["remove_label"] : [])].includes(key)) ||
     filter.policy !== (label ? "label-command/v1" : "slash-command/v1") ||
     !Array.isArray(filter.names) ||
     filter.names.length === 0 ||

@@ -4,12 +4,11 @@ const { iterateJsonlEvents } = require("./jsonl_helpers.cjs");
 const fs = require("fs");
 const { isSessionEvent } = require("./agent_session.cjs");
 const { collectUnifiedSession, parseEngineSession } = require("./unified_session.cjs");
-const { serializeSessionArtifact, inspectSessionCheckpoint } = require("./session_artifact.cjs");
+const { serializeSessionArtifact } = require("./session_artifact.cjs");
 const { generateCopilotCliStyleSummary } = require("./log_parser_shared.cjs");
 const { validateSessionFileHeader } = require("./unified_session_render.cjs");
 const { normalizeEngineLogEntries, normalizeEngineSessionEvents, parseBehaviorLog } = require("./engine_log_parser.cjs");
 const { normalizeUnifiedSessionEvent } = require("./unified_session_payload.cjs");
-const { isCollectorSessionCheckpoint, migrateLegacyAgyCheckpointJsonl } = require("./session_checkpoint.cjs");
 
 class UnrecognizedSessionError extends Error {
   constructor() {
@@ -18,10 +17,10 @@ class UnrecognizedSessionError extends Error {
   }
 }
 
-/** @param {string | number} inputPath @returns {Buffer} */
+/** @param {string} inputPath @returns {string} */
 function readSessionInput(inputPath) {
   try {
-    return fs.readFileSync(inputPath);
+    return fs.readFileSync(inputPath, "utf8");
   } catch (error) {
     throw new Error(`Failed to read session input ${inputPath}`, { cause: error });
   }
@@ -31,15 +30,10 @@ function readSessionInput(inputPath) {
  * CLI adapter for the same parsers and renderers used by workflow summaries.
  * Diagnostics go to stderr; stdout contains only the requested session text.
  * @param {string[]} args
- * @param {Buffer} [input]
  * @returns {string}
  */
-function sessionCLI(args, input) {
+function sessionCLI(args) {
   const [mode, inputPath, engine, customParser] = args;
-  if (mode === "inspect-checkpoint") {
-    if (!input) throw new Error("inspect-checkpoint requires session input");
-    return JSON.stringify(inspectSessionCheckpoint(input));
-  }
   if (!inputPath) throw new Error("A session input path is required");
   if (mode === "reconstruct") {
     const { events, maskedValues } = collectUnifiedSession({
@@ -48,28 +42,24 @@ function sessionCLI(args, input) {
       warn: message => console.error(message),
     });
     if (!events.some(event => event.provenance?.component === "agent" || event.type === "agent.execution")) throw new UnrecognizedSessionError();
-    return serializeSessionArtifact(events, maskedValues, { checkpoint: true });
+    return serializeSessionArtifact(events, maskedValues);
   }
   if (mode === "markdown" || mode === "normalize") {
-    const bytes = readSessionInput(inputPath);
-    const integrity = inspectSessionCheckpoint(bytes);
-    if (integrity.status === "invalid") throw new Error(`Invalid unified session: ${integrity.reason}`);
-    const content = migrateLegacyAgyCheckpointJsonl(bytes);
+    const content = readSessionInput(inputPath);
     const events = [];
-    for (const entry of iterateJsonlEvents(content.toString("utf8"))) {
+    for (const entry of iterateJsonlEvents(content)) {
       if (entry.type === "invalid") {
         if (entry.reason === "blank") continue;
-        throw new Error(`Malformed session JSONL at record ${events.length + 1}`, { cause: entry.error });
+        throw new Error(`Invalid session JSONL at record ${events.length + 1}`, { cause: entry.error });
       }
       if (!isSessionEvent(entry.value)) throw new Error(`Invalid session event at record ${events.length + 1}`);
       events.push(entry.value);
     }
     validateSessionFileHeader(events);
     if (mode === "normalize") {
-      const activity = integrity.status === "valid" ? events.filter(event => !isCollectorSessionCheckpoint(event)) : events;
-      const normalized = normalizeEngineSessionEvents(activity, engine ?? "custom", event => ({ ...normalizeUnifiedSessionEvent(event), provenance: event.provenance }));
-      if (normalized === activity && content === bytes) return bytes.toString("utf8");
-      return serializeSessionArtifact(normalized, [], { checkpoint: true });
+      const normalized = normalizeEngineSessionEvents(events, engine ?? "custom", event => ({ ...normalizeUnifiedSessionEvent(event), provenance: event.provenance }));
+      if (normalized === events) return content;
+      return serializeSessionArtifact(normalized);
     }
     return generateCopilotCliStyleSummary(events) + "\n";
   }
@@ -77,7 +67,7 @@ function sessionCLI(args, input) {
     if (!engine) throw new Error("An engine is required to parse an agent log");
     if (customParser) {
       if (customParser !== "behavior_log_parser.cjs") throw new Error("Invalid custom log parser");
-      const content = readSessionInput(inputPath).toString("utf8");
+      const content = readSessionInput(inputPath);
       const parsed = parseBehaviorLog(content, engine) ?? require("./" + customParser).parseLog(content);
       if (typeof parsed === "string") return parsed + "\n";
       if (Array.isArray(parsed?.mcpFailures) && parsed.mcpFailures.length > 0) {
@@ -90,15 +80,18 @@ function sessionCLI(args, input) {
       if (typeof parsed?.markdown === "string") return parsed.markdown + "\n";
       return generateCopilotCliStyleSummary(parsed?.logEntries ?? []) + "\n";
     }
-    return generateCopilotCliStyleSummary(parseEngineSession(readSessionInput(inputPath).toString("utf8"), engine)) + "\n";
+    return generateCopilotCliStyleSummary(parseEngineSession(readSessionInput(inputPath), engine)) + "\n";
   }
   throw new Error(`Unsupported session CLI mode: ${mode}`);
 }
 
-/** Go bridge. @param {{args: string[], input_path?: string}} request @returns {Promise<{output: string}>} */
-async function run(request) {
-  const input = request.input_path ? readSessionInput(request.input_path) : undefined;
-  return { output: sessionCLI(request.args, input) };
+if (require.main === module) {
+  try {
+    process.stdout.write(sessionCLI(process.argv.slice(2)));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = error instanceof UnrecognizedSessionError ? 2 : 1;
+  }
 }
 
-module.exports = { sessionCLI, run, UnrecognizedSessionError };
+module.exports = { sessionCLI, UnrecognizedSessionError };

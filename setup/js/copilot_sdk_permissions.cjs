@@ -22,7 +22,6 @@ const MAX_TOOL_DENIALS_DEFAULT = 5;
 /**
  * @typedef {{
  *   allowAllTools?: boolean,
- *   allowAllUrls?: boolean,
  *   allowedTools?: string[],
  * }} CopilotSDKPermissionConfig
  */
@@ -216,7 +215,7 @@ function isReadPathAllowedByShellRules(requestedPath, allowedPathPatterns, works
  *
  * @param {CopilotSDKPermissionConfig | undefined} permissionConfig
  * @param {import("@microsoft/copilot-sdk").PermissionHandler} approveAll
- * @param {{coreLogger?: CopilotSDKCoreLogger, logger?: (msg: string) => void, onDenied?: (requestSummary: string) => void, workspaceRoot?: string, mcpOnly?: boolean, trustedReadPaths?: string[]}=} logOptions
+ * @param {{coreLogger?: CopilotSDKCoreLogger, logger?: (msg: string) => void, onDenied?: (requestSummary: string) => void, workspaceRoot?: string, mcpOnly?: boolean}=} logOptions
  * @returns {import("@microsoft/copilot-sdk").PermissionHandler}
  */
 function buildCopilotSDKPermissionHandler(permissionConfig, approveAll, logOptions) {
@@ -361,7 +360,6 @@ function buildCopilotSDKPermissionHandler(permissionConfig, approveAll, logOptio
       case "write":
         return allowedToolEntries.has("write");
       case "read":
-        if (typeof request.path === "string" && path.isAbsolute(request.path) && logOptions?.trustedReadPaths?.includes(path.resolve(request.path))) return true;
         // Any read grant (read, read(...), read:*) is path-agnostic in Copilot SDK.
         // Always allow reads for paths at or under the workspace root (GITHUB_WORKSPACE).
         // Every workflow runs inside its own checkout and must be able to read its source tree
@@ -380,7 +378,7 @@ function buildCopilotSDKPermissionHandler(permissionConfig, approveAll, logOptio
         }
         return hasReadGrant || allowedToolEntries.has("shell") || isReadPathAllowedByShellRules(request.path, readablePathPatterns, logOptions?.workspaceRoot);
       case "url":
-        return permissionConfig?.allowAllUrls === true || allowedToolEntries.has("web_fetch");
+        return allowedToolEntries.has("web_fetch");
       case "mcp":
         // Server-only entries (for example: "github") allow all tools from that server.
         // Server+tool entries (for example: "github(get_file_contents)") allow only that tool.

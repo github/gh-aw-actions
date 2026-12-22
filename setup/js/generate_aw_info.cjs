@@ -96,7 +96,7 @@ async function main(core, ctx, githubClient) {
 
   // Build awInfo from env vars (compile-time) + context (runtime)
   const model = process.env.GH_AW_INFO_MODEL || "";
-  const workflowId = process.env.GH_AW_INFO_WORKFLOW_ID || process.env.GH_AW_SPLIT_CALLEE || "";
+  const workflowId = process.env.GH_AW_INFO_WORKFLOW_ID || "";
   if (!/^[^/]+\/[^/]+\/.+\.lock\.yml@.+$/.test(workflowId)) throw new Error("Run info requires the executing workflow identity");
   const { loadMarkdownMetadata, metadataManifestFields } = require("./markdown_metadata.cjs");
   const markdownMetadata = loadMarkdownMetadata(process.env.GITHUB_WORKSPACE || "", {
@@ -147,7 +147,7 @@ async function main(core, ctx, githubClient) {
     ...metadataManifestFields(markdownMetadata),
     workflow_call_id: buildWorkflowCallId(ctx.runId, process.env.GITHUB_RUN_ATTEMPT, workflowId),
     // GITHUB_WORKFLOW_REF identifies the top-level caller for reusable workflows.
-    caller_workflow_ref: process.env.GITHUB_WORKFLOW_REF || process.env.GH_AW_SPLIT_CALLER || "",
+    caller_workflow_ref: process.env.GITHUB_WORKFLOW_REF || "",
     experimental: process.env.GH_AW_INFO_EXPERIMENTAL === "true",
     supports_tools_allowlist: process.env.GH_AW_INFO_SUPPORTS_TOOLS_ALLOWLIST === "true",
     cache_memory: process.env.GH_AW_INFO_CACHE_MEMORY === "true",
@@ -172,7 +172,6 @@ async function main(core, ctx, githubClient) {
     },
     created_at: new Date().toISOString(),
   };
-  if (process.env.GH_AW_INFO_MODEL_AUTHORED === "true") awInfo.model_authored = true;
   if (awInfo.dry_run) {
     core.warning("Dry-run disables compiler-managed GitHub mutations only. Custom scripts/jobs, agent shell commands, external MCP servers, and custom credentials are not verified read-only.");
   }
@@ -222,14 +221,6 @@ async function main(core, ctx, githubClient) {
   if (cliVersion) {
     awInfo.cli_version = cliVersion;
   }
-  // The executing lock supplies the versions, not the caller or a later lookup of its ref.
-  const signature = process.env.GH_AW_SPLIT_SIGNATURE;
-  if (signature && /^sha256:[0-9a-f]{64}$/.test(signature)) {
-    awInfo.split_signature = signature;
-    const format = process.env.GH_AW_SPLIT_FORMAT_VERSION;
-    if (format && /^[1-9]\d{0,8}$/.test(format)) awInfo.split_format_version = Number(format);
-    if (cliVersion && /^[a-zA-Z0-9][a-zA-Z0-9_.:+-]{0,199}$/.test(cliVersion)) awInfo.split_callee_version = cliVersion;
-  }
 
   // Include deployment_state when triggered by a deployment_status event.
   // This makes the deployment state available to the agent without requiring it to
@@ -275,7 +266,7 @@ async function main(core, ctx, githubClient) {
     awInfo.workflow_ref = workflowId;
   }
   // job.workflow_sha identifies the executing workflow, unlike the caller's GITHUB_WORKFLOW_SHA.
-  const workflowSha = process.env.GH_AW_INFO_WORKFLOW_SHA || process.env.GH_AW_SPLIT_CALLEE_SHA;
+  const workflowSha = process.env.GH_AW_INFO_WORKFLOW_SHA;
   if (workflowSha && [40, 64].includes(workflowSha.length) && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(workflowSha)) {
     awInfo.workflow_sha = workflowSha;
   }

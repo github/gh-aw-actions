@@ -74,7 +74,7 @@ const path = require("path");
 const errorPatterns = require("./agent_error_patterns.cjs");
 const { detectErrors, buildOutputLines, isStepTimeout, sanitizeModelName } = errorPatterns;
 const { parseUnknownModelAICreditsAndModelFromAuditLog, parseMaxCacheMissesExceededFromEventLog } = require("./ai_credits_context.cjs");
-const { renderLogFromFile } = require("./render_log_file.cjs");
+const { renderLogFromFile } = require("./render_detection_log.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { collectAgentExecution, agentErrorDiagnosticText, parseAgentExitCode } = require("./agent_execution.cjs");
 const { writeSessionArtifact } = require("./session_artifact.cjs");
@@ -254,7 +254,7 @@ async function main({ rootDir = process.env.GH_AW_TMP_DIR || "/tmp/gh-aw" } = {}
     process.stderr.write(`[detect-agent-errors] Log file not found: ${logFile}\n`);
   }
 
-  const stdioResults = detectErrors(agentErrorDiagnosticText(logContent, process.env.GH_AW_ENGINE_ID === "aider" ? "aider" : undefined), process.env.GH_AW_AGENTIC_EXECUTION_OUTCOME === "success");
+  const stdioResults = detectErrors(agentErrorDiagnosticText(logContent, process.env.GH_AW_ENGINE_ID === "aider" ? "aider" : undefined));
 
   // Also check the AWF firewall structured JSONL logs for the `unknown_model_ai_credits`
   // event — the API proxy event log is preferred and the audit log is used as a fallback.

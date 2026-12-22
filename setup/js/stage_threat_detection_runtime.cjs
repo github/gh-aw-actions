@@ -2,10 +2,9 @@
 // runner-temp mount, including on ARC where the runner's own Node is not visible.
 const fs = require("node:fs");
 const path = require("node:path");
-const { engines } = require("./threat_engines.cjs");
 
 const engine = process.argv[2];
-const bundled = Object.hasOwn(engines, engine);
+const bundled = ["copilot", "claude", "codex"].includes(engine);
 if (!/^[a-zA-Z0-9_-]+$/.test(engine) || (!bundled && !process.argv[3])) throw new Error("Unsupported detection engine");
 const argv = bundled ? [engine] : JSON.parse(Buffer.from(process.argv[3], "base64").toString("utf8"));
 const configFiles = !bundled && process.argv[4] ? JSON.parse(Buffer.from(process.argv[4], "base64").toString("utf8")) : [];
@@ -18,15 +17,14 @@ fs.mkdirSync(runtime);
 const command = path.join(runtime, "node");
 fs.copyFileSync(process.execPath, command);
 fs.chmodSync(command, 0o755);
-if (engine === "agy") argv[0] = require("./agy_install.cjs").installAgy("agy", process.env.GH_AW_ENGINE_VERSION, runtime);
-const adapter = engines[engine];
+const nativeModel = { copilot: process.env.COPILOT_MODEL, claude: process.env.ANTHROPIC_MODEL };
 const launch = {
   command,
-  args: [path.join(root, "actions", adapter?.harness || `${engine}_harness.cjs`), ...(engine === "pi" ? [] : argv)],
+  args: [path.join(root, "actions", `${engine}_harness.cjs`), ...argv],
   convention: bundled ? engine : "imported",
   configFiles,
   ...(engine === "codex" && process.argv.includes("--awf-codex-sandbox") && { awfCodexSandbox: true }),
   streamTranscript: process.argv.at(-1) === "--stream-transcript",
-  model: process.env[`GH_AW_MODEL_DETECTION_${engine.toUpperCase().replace(/-/g, "_")}`]?.trim() || (adapter?.modelEnv && process.env[adapter.modelEnv]),
+  model: process.env[`GH_AW_MODEL_DETECTION_${engine.toUpperCase().replace(/-/g, "_")}`]?.trim() || nativeModel[engine],
 };
 fs.writeFileSync(path.join(runtime, "launch.json"), JSON.stringify(launch), { flag: "wx" });

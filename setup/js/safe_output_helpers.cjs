@@ -28,18 +28,6 @@ function parseAllowedItems(envValue) {
 }
 
 /**
- * Parse branch pattern configuration from array or comma-separated string.
- * @param {string[]|string|undefined} value
- * @returns {string[]}
- */
-function parseAllowedBranchPatterns(value) {
-  if (Array.isArray(value)) {
-    return value.map(item => String(item).trim()).filter(Boolean);
-  }
-  return (typeof value === "string" && parseAllowedItems(value)) || [];
-}
-
-/**
  * Parse and validate max count from environment variable
  * @param {string|undefined} envValue - Environment variable value
  * @param {number} defaultValue - Default value if not specified
@@ -498,15 +486,14 @@ function isTemplatableTrue(value) {
 
 /**
  * Returns true when the current execution is in staged mode.
- * Staged mode is active when either the global GH_AW_SAFE_OUTPUTS_STAGED or
- * work-queue Claim adapter GH_AW_CLAIM_ADAPTER_STAGED environment variable is
- * "true", or when the per-handler config resolves to true.
+ * Staged mode is active when either the global GH_AW_SAFE_OUTPUTS_STAGED
+ * environment variable is "true" or when the per-handler config resolves to true.
  * Use this helper in all handlers to ensure consistent staged mode detection.
  * @param {Object} [config] - Handler configuration object (may have staged: true/"true")
  * @returns {boolean}
  */
 function isStagedMode(config) {
-  return process.env.GH_AW_SAFE_OUTPUTS_STAGED === "true" || process.env.GH_AW_CLAIM_ADAPTER_STAGED === "true" || (config != null && isTemplatableTrue(config.staged));
+  return process.env.GH_AW_SAFE_OUTPUTS_STAGED === "true" || (config != null && isTemplatableTrue(config.staged));
 }
 
 /**
@@ -571,7 +558,6 @@ async function checkRequiredFilter(githubClient, repoParts, itemNumber, required
 
 module.exports = {
   parseAllowedItems,
-  parseAllowedBranchPatterns,
   parseMaxCount,
   resolveTarget,
   assertTargetAuthorizationInvariant,

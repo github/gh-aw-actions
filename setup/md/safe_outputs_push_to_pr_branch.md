@@ -1,7 +1,3 @@
----
-name: aw-safe-outputs
-description: "GitHub writes and completion"
----
 
 **Pushing Changes to a Pull Request Branch**
 

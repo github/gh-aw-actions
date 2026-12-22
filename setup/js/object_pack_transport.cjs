@@ -9,9 +9,9 @@ const zlib = require("zlib");
 const { execLocalGitSync } = require("./git_helpers.cjs");
 const { fetchRecoveryObjects } = require("./object_pack_fetch.cjs");
 const { getObjectPackLimits } = require("./object_pack_limits.cjs");
-const { getPatchPathForBranchInRepo, transportWritePath } = require("./git_patch_utils.cjs");
+const { getPatchPathForBranchInRepo } = require("./git_patch_utils.cjs");
 const { getExcludedFiles, WORKFLOW_COMPILATION_NOTICE } = require("./workflow_file_exclusions.cjs");
-const { currentClaimAssignment, currentClaimHandle } = require("./work_queue_client.cjs");
+const { currentClaimAssignment, currentClaimHandle } = require("./work_queue_claim_scope.cjs");
 const { OBJECT_PACK_PREVIEW_HEADER } = require("./object_pack_constants.cjs");
 
 const MAGIC = Buffer.from("GH-AW-OBJECT-PACK 1\n");
@@ -56,9 +56,7 @@ function isObjectPack(bytes) {
 function canRecoverPatch(result) {
   const eligible =
     !result.success &&
-    (["missing_base", "missing_pr_head", "shallow_history", "patch_too_large"].includes(result.errorCode) ||
-      /^Failed to generate (?:filtered )?patch:/.test(result.error || "") ||
-      /^Pinned commit failed to generate patch:/.test(result.error || ""));
+    (["missing_base", "missing_pr_head", "shallow_history"].includes(result.errorCode) || /^Failed to generate (?:filtered )?patch:/.test(result.error || "") || /^Pinned commit failed to generate patch:/.test(result.error || ""));
   traceObjectPack("patch-resolution", { eligible });
   return eligible;
 }
@@ -193,7 +191,7 @@ function createObjectPack(branch, repo, tip, options = {}) {
   const cwd = workspacePath.trim() ? path.resolve(workspace, workspacePath) : options.cwd || workspace;
   const relative = path.relative(workspace, cwd);
   if (workspacePath.trim() && (relative.startsWith("..") || path.isAbsolute(relative))) throw new Error("Object-pack workspace must stay under GITHUB_WORKSPACE");
-  const patchPath = transportWritePath(getPatchPathForBranchInRepo(branch, repo, options.artifactId));
+  const patchPath = getPatchPathForBranchInRepo(branch, repo);
   const bundlePath = patchPath.replace(/\.patch$/, ".bundle");
   let directory = "";
   try {
@@ -348,7 +346,7 @@ async function recoverObjectPackChecked(transport, paths, options) {
     `,
         require.resolve("./generate_git_patch.cjs"),
         require.resolve("./generate_git_bundle.cjs"),
-        require.resolve("./work_queue_client.cjs"),
+        require.resolve("./work_queue_claim_scope.cjs"),
         require.resolve("./git_helpers.cjs"),
       ],
       {

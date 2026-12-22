@@ -32,7 +32,7 @@ const { parseBoolTemplatable, parseIntTemplatable } = require("./templatable.cjs
 const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
 const { generateHistoryLink, generateHistoryUrl } = require("./generate_history_link.cjs");
 const { MAX_LABELS } = require("./constants.cjs");
-const { fetchAllRepoLabels, applyIssueLabelChanges } = require("./github_api_helpers.cjs");
+const { fetchAllRepoLabels } = require("./github_api_helpers.cjs");
 const { resolveDefaultMentions, resolveMentionsForItem } = require("./resolve_mentions_from_payload.cjs");
 
 /**
@@ -176,27 +176,40 @@ async function fetchLabelIds(githubClient, owner, repo, labelNames) {
 
 /**
  * Applies labels to a discussion using GraphQL
- * @param {string} owner - Repository owner
- * @param {string} repo - Repository name
  * @param {string} discussionId - Discussion node ID
- * @param {Array<{name: string, id: string}>} labels - Repository labels to add
+ * @param {string[]} labelIds - Array of label node IDs to add
  * @returns {Promise<boolean>} True if labels were applied successfully
  */
-async function applyLabelsToDiscussion(githubClient, owner, repo, discussionId, labels) {
-  if (!labels || labels.length === 0) {
+async function applyLabelsToDiscussion(githubClient, discussionId, labelIds) {
+  if (!labelIds || labelIds.length === 0) {
     return true; // Nothing to do
   }
 
   try {
-    const appliedLabels = await applyIssueLabelChanges(githubClient, {
-      owner,
-      repo,
+    const addLabelsMutation = `
+      mutation($labelableId: ID!, $labelIds: [ID!]!) {
+        addLabelsToLabelable(input: {
+          labelableId: $labelableId,
+          labelIds: $labelIds
+        }) {
+          labelable {
+            id
+            labels(first: 10) {
+              nodes {
+                name
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    const mutationResult = await githubClient.graphql(addLabelsMutation, {
       labelableId: discussionId,
-      labelsToAdd: labels.map(label => ({ name: label.name })),
-      labelsToRemove: [],
-      repositoryLabels: labels,
+      labelIds: labelIds,
     });
 
+    const appliedLabels = mutationResult?.addLabelsToLabelable?.labelable?.labels?.nodes || [];
     core.info(`Successfully applied ${appliedLabels.length} labels to discussion`);
     return true;
   } catch (error) {
@@ -691,7 +704,7 @@ async function main(config = {}) {
           core.info(`Attempting to close older discussions for ${qualifiedItemRepo}#${discussion.number} using ${searchKey}`);
           try {
             const closedDiscussions = await closeOlderDiscussionsFunc(
-              githubClient,
+              github,
               repoParts.owner,
               repoParts.repo,
               workflowId,
@@ -719,7 +732,8 @@ async function main(config = {}) {
         core.info(`Applying ${discussionLabels.length} labels to discussion: ${discussionLabels.join(", ")}`);
         const labelIdsData = await fetchLabelIds(githubClient, repoParts.owner, repoParts.repo, discussionLabels);
         if (labelIdsData.length > 0) {
-          const labelsApplied = await applyLabelsToDiscussion(githubClient, repoParts.owner, repoParts.repo, discussion.id, labelIdsData);
+          const labelIds = labelIdsData.map(l => l.id);
+          const labelsApplied = await applyLabelsToDiscussion(githubClient, discussion.id, labelIds);
           if (labelsApplied) {
             core.info(`✓ Applied labels: ${labelIdsData.map(l => l.name).join(", ")}`);
           }

@@ -33,7 +33,6 @@ const {
   canUseAWFMainModelSelector,
   getAWFModelRoutingPolicy,
   isModelAvailableInReflectData,
-  isReservedRouterModelName,
   mapAWFRoutingEffort,
   parseAutomaticModelSelector,
   routingEndpointPaths,
@@ -189,7 +188,7 @@ function routingModelsFor(reflectData, providers) {
  * @returns {"supported" | "unsupported" | "unknown"}
  */
 function endpointSupportIn(model, routingModels, wireApi) {
-  const id = splitModelIdentifier(model).base.toLowerCase();
+  const id = String(model || "").toLowerCase();
   const entries = routingModels.filter(candidate => typeof candidate?.model_id === "string" && candidate.model_id.toLowerCase() === id);
   if (entries.some(entry => Array.isArray(entry.supported_endpoints) && routingEndpointPaths(entry.supported_endpoints).includes(wireApi))) return "supported";
   const complete =
@@ -335,7 +334,7 @@ async function resolveEngineSubagentModels(options) {
     const fail = (
       /** @type {InstanceType<typeof ModelAliasResolutionError>} */ failure,
       /** @type {string} */ detail,
-      /** @type {"tier_fallback" | "router" | undefined} */ selectionSource = undefined,
+      /** @type {"tier_fallback" | undefined} */ selectionSource = undefined,
       /** @type {{ record?: boolean }} */ failOptions = {}
     ) => {
       if (failOptions.record !== false) {
@@ -355,10 +354,9 @@ async function resolveEngineSubagentModels(options) {
     }
 
     const { base, params: configuredParams } = splitModelIdentifier(configuredModel);
-    const reservedRouter = isReservedRouterModelName(configuredModel);
     const slash = base.indexOf("/");
     const prefix = slash > 0 ? base.slice(0, slash) : "";
-    if (!reservedRouter && prefix && canonicalProviderName(prefix) !== canonicalProviderName(options.provider)) {
+    if (prefix && canonicalProviderName(prefix) !== canonicalProviderName(options.provider)) {
       fail(new ModelAliasResolutionError(configuredModel, "model_unavailable", { provider: prefix }), `Sub-agent model '${configuredModel}' names provider '${prefix}', but ${engine} is provisioned for '${options.provider}'.`);
       continue;
     }
@@ -411,9 +409,6 @@ async function resolveEngineSubagentModels(options) {
         outcome.publishSelected.push(() => selected.publish("resolved"));
         continue;
       }
-    } else if (reservedRouter) {
-      fail(new ModelAliasResolutionError(configuredModel, "catalog_unavailable", { provider: options.provider }), `Sub-agent model '${configuredModel}' requires AWF router-backed /select-model.`);
-      continue;
     }
 
     const constrain = (/** @type {any} */ data) => (wireApi && !isLiveExact(data) ? restrictReflectToEndpoint(data, providers, wireApi) : data);
@@ -534,7 +529,7 @@ function claudeSubagentEffortConstraints(auto, sessionEffort, supportsAgentEffor
  * @param {Parameters<typeof applyClaudeSubagentModels>[0]} options
  * @param {NodeJS.ProcessEnv} env
  */
-async function selectClaudeSubagentModel(role, configuredModel, aliasMap, supportsAgentEffort, options, env, enabled = true) {
+async function selectClaudeSubagentModel(role, configuredModel, aliasMap, supportsAgentEffort, options, env) {
   let applyAgentEffort = false;
   let omitEffortOnly = false;
   const selected = await selectSubagentModelFromAWF({
@@ -544,7 +539,6 @@ async function selectClaudeSubagentModel(role, configuredModel, aliasMap, suppor
     provider: options.provider,
     aliasMap,
     reflectData: options.reflectData,
-    enabled,
     env,
     logger: options.logger,
     fetchImpl: options.fetchSelectModel,
@@ -674,9 +668,8 @@ async function applyClaudeSubagentModels(options) {
       continue;
     }
     if (declaredNames.has(agent.name)) continue;
-    if (automaticSelector(agent.model) || isReservedRouterModelName(agent.model)) {
-      const kind = isReservedRouterModelName(agent.model) ? "routed" : "automatic";
-      logger(`warning: repository agent '${agent.name}' (${agent.path}) declares ${kind} model '${agent.model}'; the agent file is left unchanged, so ${kind} selection is not applied.`);
+    if (automaticSelector(agent.model)) {
+      logger(`warning: repository agent '${agent.name}' (${agent.path}) declares automatic model '${agent.model}'; the agent file is left unchanged, so automatic selection is not applied.`);
       continue;
     }
     repository.push({ ...agent, name: agent.name });
@@ -687,14 +680,13 @@ async function applyClaudeSubagentModels(options) {
   let supportsAgentEffort;
   if (canSelect && aliasMap === undefined) aliasMap = loadModelAliasMap({ reflectData: options.reflectData, env });
   for (const agent of declared) {
-    if (!agent.model || agent.model.toLowerCase() === "inherit") continue;
-    if (!canSelect && !isReservedRouterModelName(agent.model)) continue;
+    if (!canSelect || !agent.model || agent.model.toLowerCase() === "inherit") continue;
     try {
-      const selected = await selectClaudeSubagentModel(agent.name, agent.model, aliasMap, () => (supportsAgentEffort ??= claudeSupportsSubagentEffort(options.claudeCommand || "claude", env)), options, env, canSelect);
+      const selected = await selectClaudeSubagentModel(agent.name, agent.model, aliasMap, () => (supportsAgentEffort ??= claudeSupportsSubagentEffort(options.claudeCommand || "claude", env)), options, env);
       if (selected) selections.set(agent.name, selected);
     } catch (error) {
       const message = getErrorMessage(error);
-      logger(`claude sub-agent '${agent.name}': ${message.endsWith(".") ? message : `${message}.`} Refusing to start Claude with an unresolved ${isReservedRouterModelName(agent.model) ? "routed" : "automatic"} sub-agent model.`);
+      logger(`claude sub-agent '${agent.name}': ${message.endsWith(".") ? message : `${message}.`} Refusing to start Claude with an unresolved automatic sub-agent model.`);
       return { ok: false, resolutions: [] };
     }
   }
@@ -1138,8 +1130,6 @@ module.exports = {
   applyCodexSubagentModels,
   isDetectionPhase,
   listMarkdownAgentFiles,
-  modelEndpointSupport,
   replaceAgentModel,
   resolveEngineSubagentModels,
-  restrictReflectToEndpoint,
 };

@@ -19,19 +19,7 @@ const { spawnSync } = require("child_process");
 
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { execLocalGitSync: execGitSync } = require("./git_helpers.cjs");
-const { scopedArtifactFilename } = require("./work_queue_client.cjs");
-const { normalizeCommitSHA } = require("./commit_sha_helpers.cjs");
-
-/** @param {unknown} value @param {string} cwd */
-function resolveVerifiedBaseSha(value, cwd) {
-  const sha = normalizeCommitSHA(value);
-  if (!sha) return "";
-  try {
-    return execGitSync(["rev-parse", "--verify", `${sha}^{commit}`], { cwd, suppressLogs: true }).trim();
-  } catch {
-    return "";
-  }
-}
+const { scopedArtifactFilename } = require("./work_queue_claim_scope.cjs");
 
 /**
  * Debug logging helper - logs to stderr when DEBUG env var matches
@@ -82,41 +70,14 @@ function sanitizeRepoSlugForPatch(repoSlug) {
   return sanitizeForFilename(repoSlug, "");
 }
 
-/** Longest repo label kept in invocation-scoped names. */
-const MAX_ARTIFACT_REPO_LABEL = 64;
-
-/**
- * Validate a per-invocation transport identifier.
- * @param {string | undefined} artifactId
- * @returns {string | undefined}
- */
-function validateArtifactId(artifactId) {
-  if (artifactId === undefined) return undefined;
-  if (typeof artifactId !== "string" || !/^[a-f0-9]{32}$/.test(artifactId)) throw new Error("Invalid transport artifact identifier");
-  return artifactId;
-}
-
-/** @param {string} canonicalPath */
-function transportWritePath(canonicalPath) {
-  return process.env.GH_AW_PR_TRANSPORT_EXCHANGE === "1" ? canonicalPath.replace(/^\/tmp\/gh-aw\//, "/tmp/gh-aw-safeoutputs-exchange/") : canonicalPath;
-}
-
 /**
  * Get the patch file path for a given branch name
- *
- * Without an identifier this is the legacy `aw-<branch>.patch` name written by
- * generate_git_patch.sh. With a validated per-invocation identifier the name is
- * `aw-<id>.patch`: the identifier is unique per call and independent of any
- * branch-name normalization applied between collection and publication, and the
- * name stays within filesystem limits for any branch length.
  * @param {string} branchName - The branch name
- * @param {string} [artifactId] - Per-invocation transport identifier
  * @returns {string} The full patch file path
  */
-function getPatchPathForBranch(branchName, artifactId) {
+function getPatchPathForBranch(branchName) {
   const sanitized = sanitizeBranchNameForPatch(branchName);
-  const id = validateArtifactId(artifactId);
-  return scopedArtifactFilename(`/tmp/gh-aw/aw-${id || sanitized}.patch`);
+  return scopedArtifactFilename(`/tmp/gh-aw/aw-${sanitized}.patch`);
 }
 
 /**
@@ -124,17 +85,11 @@ function getPatchPathForBranch(branchName, artifactId) {
  * Used for multi-repo scenarios to prevent patch file collisions
  * @param {string} branchName - The branch name
  * @param {string} repoSlug - The repository slug (owner/repo)
- * @param {string} [artifactId] - Per-invocation transport identifier
  * @returns {string} The full patch file path including repo disambiguation
  */
-function getPatchPathForBranchInRepo(branchName, repoSlug, artifactId) {
+function getPatchPathForBranchInRepo(branchName, repoSlug) {
   const sanitizedBranch = sanitizeBranchNameForPatch(branchName);
   const sanitizedRepo = sanitizeRepoSlugForPatch(repoSlug);
-  const id = validateArtifactId(artifactId);
-  if (id) {
-    const repoLabel = sanitizedRepo.slice(0, MAX_ARTIFACT_REPO_LABEL).replace(/-$/, "");
-    return scopedArtifactFilename(`/tmp/gh-aw/aw-${repoLabel ? `${repoLabel}-` : ""}${id}.patch`);
-  }
   return scopedArtifactFilename(`/tmp/gh-aw/aw-${sanitizedRepo}-${sanitizedBranch}.patch`);
 }
 
@@ -494,17 +449,12 @@ function describeGitFailure(message, cwd) {
   );
 }
 
-const BUNDLE_PREVIEW_HEADER = "GH-AW incremental bundle preview v1";
-
 module.exports = {
-  BUNDLE_PREVIEW_HEADER,
-  resolveVerifiedBaseSha,
   sanitizeForFilename,
   sanitizeBranchNameForPatch,
   sanitizeRepoSlugForPatch,
   getPatchPathForBranch,
   getPatchPathForBranchInRepo,
-  transportWritePath,
   buildExcludePathspecs,
   computeIncrementalDiffSize,
   getPatchDiffSizeBytes,

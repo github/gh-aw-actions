@@ -6,8 +6,6 @@ const bundleReader = require("./threat_bundle_diff.cjs");
 const { redactBuiltInPatterns } = require("./redact_secrets.cjs");
 const fileLimit = 512 * 1024;
 const preparationLimit = 1024 * 1024;
-// Keep complete structured output small enough to fit in detector context.
-const artifactEvidenceLimit = 64 * 1024;
 const entryLimit = 256;
 
 const labels = {
@@ -15,14 +13,6 @@ const labels = {
   prompt_template: "aw-prompts/prompt-template.txt",
   prompt_import_tree: "aw-prompts/prompt-import-tree.json",
 };
-
-function artifactEvidenceFailure(warnings) {
-  if (!warnings.length) return "";
-  if (warnings.some(({ field }) => field === "agent_output")) {
-    return "Artifact publication requires readable, complete agent output; refusing to proceed.";
-  }
-  return "Artifact publication requires complete, readable detection evidence; refusing to proceed.";
-}
 
 function uninspectable(what, reason) {
   return `${what} was NOT analyzed: ${reason}. Treat this channel as unexamined rather than empty, and do not draw any conclusion about its contents. This is a staging or configuration failure, not evidence of a threat: do NOT report a threat on the basis of this notice alone.`;
@@ -59,7 +49,7 @@ function inspect(dir, relative, { probe = false, limit = fileLimit, budget = und
     else {
       limit = Math.min(limit, budget?.remaining ?? limit);
       if (stat.size > limit) throw new Error(`exceeds ${limit}-byte preparation limit`);
-      const buffer = Buffer.alloc(stat.size + 1);
+      const buffer = Buffer.alloc(limit + 1);
       let size = 0;
       while (size < buffer.length) {
         const bytes = fs.readSync(fd, buffer, size, buffer.length - size, null);
@@ -67,7 +57,7 @@ function inspect(dir, relative, { probe = false, limit = fileLimit, budget = und
         size += bytes;
       }
       if (budget) budget.remaining -= Math.min(limit, size);
-      if (size > stat.size) throw new Error("file grew during preparation");
+      if (size > limit) throw new Error(`exceeds ${limit}-byte preparation limit`);
       content = buffer.toString("utf8", 0, size);
     }
     return { path: file, status: probe || content.trim() ? "ok" : "absent", size: stat.size, content, error: "" };
@@ -77,11 +67,6 @@ function inspect(dir, relative, { probe = false, limit = fileLimit, budget = und
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
-}
-
-/** @param {string} dir @param {{remaining:number}} [budget] */
-function inspectAgentOutput(dir, budget) {
-  return inspect(dir, "agent_output.json", process.env.GH_AW_DETECTION_REQUIRE_AGENT_OUTPUT === "true" ? { limit: artifactEvidenceLimit } : { budget });
 }
 
 // Bound enumeration itself, not just the number of matching entries retained.
@@ -97,27 +82,6 @@ function listEntries(dir) {
     handle.closeSync();
   }
   return names.sort();
-}
-
-function listPatchFiles(dir) {
-  const files = [];
-  function collect(relative) {
-    for (const name of listEntries(path.join(dir, relative))) {
-      if (!name.startsWith("aw-") || (!name.endsWith(".patch") && !name.endsWith(".bundle"))) continue;
-      const file = path.join(relative, name);
-      if (!fs.lstatSync(path.join(dir, file)).isDirectory()) files.push(file);
-      if (files.length > entryLimit) throw new Error(`patches exceed ${entryLimit}-entry preparation limit`);
-    }
-  }
-  collect("");
-  const claims = path.join(dir, "claims");
-  if (fs.existsSync(claims) && fs.lstatSync(claims).isDirectory()) {
-    for (const claim of listEntries(claims)) {
-      if (!/^[a-f0-9]{64}$/.test(claim) || !fs.lstatSync(path.join(claims, claim)).isDirectory()) continue;
-      collect(path.join("claims", claim));
-    }
-  }
-  return files;
 }
 
 function readActivation(dir) {
@@ -260,7 +224,7 @@ function readPatches(dir, warn, expandBundles) {
   let attempts = 0;
   let files = [];
   try {
-    files = listPatchFiles(dir);
+    files = listEntries(dir).filter(name => name.startsWith("aw-") && (name.endsWith(".patch") || name.endsWith(".bundle")) && !fs.lstatSync(path.join(dir, name)).isDirectory());
   } catch (err) {
     warn("patch", `Unable to list patch/bundle entries: ${err.message}`);
     infos.push(uninspectable("Patch/bundle directory", "its entries could not be listed"));
@@ -270,12 +234,13 @@ function readPatches(dir, warn, expandBundles) {
     if (!file.path || file.error) unreadable.push(`${JSON.stringify(path.join(dir, name))} (could not be read)`);
     else {
       if (expandBundles && name.endsWith(".bundle")) {
-        if (++attempts > 4) throw new Error("Cannot inspect all Git bundles: four-bundle preparation limit exceeded");
+        if (++attempts > 4) {
+          unreadable.push(`${JSON.stringify(name)} (four-bundle preparation limit)`);
+          continue;
+        }
         try {
           bundleDiffs.push({ path: file.path, diff: bundleReader.readBundleDiff(file.path) });
-        } catch (error) {
-          // Missing replay history must not turn an uninspected bundle into a clean verdict.
-          if (error instanceof bundleReader.MissingBundlePrerequisiteError) throw error;
+        } catch {
           unreadable.push(`${JSON.stringify(name)} (offline diff unavailable)`);
           continue;
         }
@@ -311,19 +276,15 @@ function loadArtifacts(dir, { expandBundles = true } = {}) {
     warn("prompt", `Detection context prompt at ${prompt.path} could not be read (${prompt.error}). Its contents were not examined; detection will continue with fallback workflow context. This failure is not itself evidence of a threat.`);
   else if (prompt.status === "absent") warn("prompt", `Detection context prompt at ${prompt.path} is empty. Detection will continue with fallback workflow context.`);
 
-  const output = inspectAgentOutput(dir, budget);
+  const output = inspect(dir, "agent_output.json", { budget });
   let validOutput = false;
-  let hasPullRequestArtifacts = false;
   if (output.error) warn("agent_output", `Agent output at ${output.path} could not be read: ${output.error}.`);
   else if (!output.path) warn("agent_output", `Missing agent output file at ${path.join(dir, "agent_output.json")}. Detection will run without the agent's structured output.`);
   else if (!output.size) warn("agent_output", `Agent output file at ${output.path} is empty. Detection will run without the agent's structured output.`);
   else {
     try {
-      const parsed = JSON.parse(output.content);
-      hasPullRequestArtifacts =
-        Array.isArray(parsed?.items) && parsed.items.some(item => item?.type === "create_pull_request_artifact" || (item?.type === "create_pull_request" && Array.isArray(item.artifacts) && item.artifacts.length > 0));
-      validOutput = process.env.GH_AW_DETECTION_REQUIRE_AGENT_OUTPUT !== "true" || Array.isArray(parsed?.items);
-      if (!validOutput) warn("agent_output", `Agent output file at ${output.path} does not contain an items array.`);
+      JSON.parse(output.content);
+      validOutput = true;
     } catch {
       warn("agent_output", `Agent output file at ${output.path} is not valid JSON. Detection will run without the agent's structured output.`);
     }
@@ -335,7 +296,6 @@ function loadArtifacts(dir, { expandBundles = true } = {}) {
   return {
     inputs,
     outputSize: output.size,
-    hasPullRequestArtifacts,
     outputUnreadable: output.status === "unreadable",
     outputPath: output.error ? uninspectable("Agent output", "it could not be read") : output.path || "No agent output file found",
     activation,
@@ -354,14 +314,4 @@ function readHostPrompt(file) {
   return input.content;
 }
 
-module.exports = {
-  loadArtifacts,
-  labels,
-  uninspectable,
-  warning,
-  readHostPrompt,
-  inspect,
-  inspectAgentOutput,
-  listPatchFiles,
-  artifactEvidenceFailure,
-};
+module.exports = { loadArtifacts, labels, uninspectable, warning, readHostPrompt, inspect };

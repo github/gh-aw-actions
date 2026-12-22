@@ -12,16 +12,13 @@ const fs = require("fs");
 /** @type {typeof import("crypto")} */
 const crypto = require("crypto");
 const { updateActivationComment } = require("./update_activation_comment.cjs");
-const { pushSignedCommits, SignedCommitPublicationUnconfirmed } = require("./push_signed_commits.cjs");
+const { pushSignedCommits } = require("./push_signed_commits.cjs");
 const { getTrackerID } = require("./get_tracker_id.cjs");
 const { removeDuplicateTitleFromDescription } = require("./remove_duplicate_title.cjs");
 const { sanitizeTitle, applyTitlePrefix } = require("./sanitize_title.cjs");
 const { sanitizeContent } = require("./sanitize_content.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { ERR_VALIDATION, SAFE_OUTPUT_CONTRACT_TARGET_BRANCH, SAFE_OUTPUT_CONTRACT_PATCH_FILES, SAFE_OUTPUT_CONTRACT_PATCH_SIZE, SAFE_OUTPUT_CONTRACT_FILE_PROTECTION, SAFE_OUTPUT_CONTRACT_EMPTY_PATCH } = require("./error_codes.cjs");
-const { replaceTemporaryIdReferences, replaceTemporaryIdReferencesInPatch, getOrGenerateTemporaryId, normalizeTemporaryId, extractTemporaryIdReferences } = require("./temporary_id.cjs");
-const { publishPullRequestArtifact } = require("./create_pull_request_artifact.cjs");
-const { maxPullRequestArtifacts } = require("./pull_request_artifact_limits.cjs");
+const { replaceTemporaryIdReferences, replaceTemporaryIdReferencesInPatch, getOrGenerateTemporaryId } = require("./temporary_id.cjs");
 const { resolveTargetRepoConfig, resolveAndValidateRepo, resolveFailureIssueRepo } = require("./repo_helpers.cjs");
 const { addExpirationToFooter } = require("./ephemerals.cjs");
 const { generateWorkflowIdMarker, generateWorkflowCallIdMarker, generateCloseKeyMarker, normalizeCloseOlderKey } = require("./generate_footer.cjs");
@@ -30,14 +27,14 @@ const { assembleMarkdownBodyParts } = require("./markdown_body_helpers.cjs");
 const { appendExecutionProvenance, appendReportExecutionProvenance, stripExecutionProvenance } = require("./execution_provenance.cjs");
 const { getBodyHeader, getDisclosureHeader } = require("./messages_header.cjs");
 const { getBodyFooterMessage } = require("./messages_footer.cjs");
-const { getDetectionReasonText, getEffectiveDetectionConclusion } = require("./threat_detection_warning.cjs");
+const { getDetectionReasonText } = require("./threat_detection_warning.cjs");
 const { generateHistoryUrl } = require("./generate_history_link.cjs");
 const { normalizeBranchName } = require("./normalize_branch_name.cjs");
 const { pushExtraEmptyCommit } = require("./extra_empty_commit.cjs");
-const { createCheckoutManager, getIndependentGitAuthEnv } = require("./dynamic_checkout.cjs");
+const { createCheckoutManager } = require("./dynamic_checkout.cjs");
 const { closeOlderPullRequests } = require("./close_older_pull_requests.cjs");
-const { findRepoCheckout, resolveMappedCheckout } = require("./find_repo_checkout.cjs");
-const { resolveBaseBranch } = require("./get_base_branch.cjs");
+const { findRepoCheckout } = require("./find_repo_checkout.cjs");
+const { getBaseBranch } = require("./get_base_branch.cjs");
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
 const { checkFileProtection, checkFileProtectionPostApply } = require("./manifest_file_helpers.cjs");
@@ -47,7 +44,7 @@ const { COPILOT_REVIEWER_BOT, FAQ_CREATE_PR_PERMISSIONS_URL } = require("./const
 const { isStagedMode } = require("./safe_output_helpers.cjs");
 const { extractPatchBaseCommit } = require("./commit_sha_helpers.cjs");
 const { withRetry, RATE_LIMIT_RETRY_CONFIG } = require("./error_recovery.cjs");
-const { createOrUpdatePullRequest, findReusablePullRequest } = require("./create_or_update_pull_request.cjs");
+const { createOrUpdatePullRequest } = require("./create_or_update_pull_request.cjs");
 const { findAgent, getIssueDetails, assignAgentToIssue } = require("./assign_agent_helpers.cjs");
 const { createTokenBrokerGitHubClient, isTokenBrokerEnabled } = require("./token_broker_github.cjs");
 const { ensureFullHistoryForBundle, importLocalBundle, offlineGitOptions, getBundlePrerequisites, linearizeRangeAsCommit } = require("./git_helpers.cjs");
@@ -262,16 +259,15 @@ function parseAutoMergeConfig(value) {
  * @param {string} originalAgentBranch - Original source branch name from the agent, if different
  * @param {{ exec: Function, getExecOutput: Function }} execApi - GitHub Actions exec API
  * @param {boolean} [allowFullHistoryFetch=false] - Explicit opt-in to unbounded prerequisite recovery.
- * @param {Record<string, string>} [gitAuthEnv]
  * @returns {Promise<void>}
  */
-async function applyBundleToBranch(bundleFilePath, branchName, originalAgentBranch, execApi, allowFullHistoryFetch = false, gitAuthEnv) {
+async function applyBundleToBranch(bundleFilePath, branchName, originalAgentBranch, execApi, allowFullHistoryFetch = false) {
   const bundleBranchRef = `refs/heads/${originalAgentBranch || branchName}`;
   const bundleTargetRef = `refs/heads/${branchName}`;
   const bundleTempRef = createBundleTempRef(branchName);
 
   try {
-    await ensureFullHistoryForBundle(execApi, gitAuthEnv ? { env: gitAuthEnv } : {}, { bundleFilePath, allowFullHistoryFetch });
+    await ensureFullHistoryForBundle(execApi, {}, { bundleFilePath, allowFullHistoryFetch });
     core.info(`Applying bundle ${bundleFilePath} to ${bundleTargetRef} using temp ref ${bundleTempRef} from ${bundleBranchRef}`);
 
     await importLocalBundle(execApi, bundleFilePath, bundleBranchRef, bundleTempRef);
@@ -306,7 +302,7 @@ async function applyBundleToBranch(bundleFilePath, branchName, originalAgentBran
  * @param {string} [bundleFilePath] - Optional path to the bundle file; used to extract the
  *   precise base commit the agent worked from.
  * @param {{ excludedFiles?: string[], gitOpts?: Object }} [options]
- * @returns {Promise<string>}
+ * @returns {Promise<void>}
  */
 async function rewriteBundleBranchAsSingleCommit(baseBranch, execApi, bundleFilePath, options = {}) {
   const fallbackBaseRef = `origin/${baseBranch}`;
@@ -355,11 +351,6 @@ async function rewriteBundleBranchAsSingleCommit(baseBranch, execApi, bundleFile
 
   core.warning(`Rewriting bundled commits to a single linear commit for signed push compatibility (base: ${baseRef})`);
   const gitArgs = options.gitOpts ? [options.gitOpts] : [];
-  const { exitCode: baseExitCode, stdout: baseCommitOut } = await execApi.getExecOutput("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], ...gitArgs);
-  const selectedParent = baseCommitOut.trim();
-  if (baseExitCode !== 0 || !/^[a-f0-9]{40,64}$/i.test(selectedParent)) {
-    throw new Error(`Could not resolve the selected bundle rewrite parent '${baseRef}'`);
-  }
   const { stdout: originalHeadOut } = await execApi.getExecOutput("git", ["rev-parse", "HEAD"], ...gitArgs);
   const releaseRewriteCleanup = execApi.registerRewriteCleanup?.(originalHeadOut.trim(), options.gitOpts || { cwd: process.cwd() });
   const newHead = await linearizeRangeAsCommit(baseRef, commitHeadline, execApi, {
@@ -369,7 +360,6 @@ async function rewriteBundleBranchAsSingleCommit(baseBranch, execApi, bundleFile
   });
   releaseRewriteCleanup?.();
   core.info(`Bundle rewrite completed (new HEAD: ${newHead})`);
-  return selectedParent;
 }
 
 // NOTE: isLabelTransientError, LABEL_MAX_RETRIES, LABEL_INITIAL_DELAY_MS, LABEL_MAX_DELAY_MS,
@@ -615,44 +605,54 @@ function enforcePullRequestLimits(patchContent, maxFiles = MAX_FILES) {
 
   // Check file count - max limit exceeded check
   if (fileCount > limit) {
-    throw Object.assign(
-      new Error(
-        `E003: Cannot create pull request with more than ${limit} files (received ${fileCount}). ` +
-          `To increase the limit, set \`max-patch-files: ${fileCount}\` (or higher) under ` +
-          `\`safe-outputs.create-pull-request\` in your workflow frontmatter.`
-      ),
-      { code: SAFE_OUTPUT_CONTRACT_PATCH_FILES }
+    throw new Error(
+      `E003: Cannot create pull request with more than ${limit} files (received ${fileCount}). ` +
+        `To increase the limit, set \`max-patch-files: ${fileCount}\` (or higher) under ` +
+        `\`safe-outputs.create-pull-request\` in your workflow frontmatter.`
     );
   }
 }
 
 /**
- * Resolve a branch collision without modifying the remote ref. An explicitly
- * reusable branch is pinned to its observed head for the subsequent push.
+ * Check whether the remote branch already exists and, if so, either reuse it
+ * (when preserve-branch-name and recreate-ref are enabled, by force-deleting
+ * the remote ref so the subsequent push recreates it from the local HEAD) or rename
+ * the local branch by appending a random hex suffix.
+ *
+ * The "force-delete then recreate" semantic is gated behind `recreate-ref`
+ * because the existing remote branch may have diverged from the local HEAD
+ * (e.g. a long-lived branch whose previous PR was merged and is now behind
+ * the base branch). Deleting the ref first lets `pushSignedCommits` recreate
+ * the branch at the local commit's parent OID and replay only the local
+ * commits via the GraphQL `createCommitOnBranch` mutation, which is what
+ * users intend by enabling `recreate-ref` on a reusable branch.
+ *
+ * When `preserve-branch-name: true` but `recreate-ref: false` (default),
+ * an existing remote branch results in an error so the caller falls back to
+ * the configured fallback (e.g. opening an issue) rather than silently
+ * destroying the remote ref.
  *
  * @param {string} branchName - Current local branch name.
  * @param {boolean} preserveBranchName - Whether preserve-branch-name is enabled.
  * @param {object} [options] - Additional options.
  * @param {boolean} [options.recreateRef] - Whether recreate-ref is enabled.
  *   Only meaningful when preserveBranchName is true.
+ * @param {any} [options.githubClient] - Authenticated Octokit client used to delete the
+ *   existing remote ref when recreate-ref is enabled.
+ * @param {string} [options.owner] - Repository owner for the deleteRef call.
+ * @param {string} [options.repo] - Repository name for the deleteRef call.
  * @param {string} [options.remoteTarget] - Remote name or URL used for remote branch existence checks.
  * @param {string} [options.remoteToken] - Optional token used for authenticated remote branch checks.
- * @param {Record<string, string>} [options.gitAuthEnv] - Independent per-command checkout authentication.
  * @param {string} [options.cwd] - Optional working directory for git operations; scopes git config overrides to the correct checkout.
  * @param {() => void} [options.assertTransportUnchanged]
- * @returns {Promise<{branch: string, expectedRemoteHead?: string}>}
+ * @returns {Promise<string>} The (possibly renamed) branch name to use going forward.
  */
 async function handleRemoteBranchCollision(branchName, preserveBranchName, options = {}) {
   const cwd = options.cwd;
-  const ref = `refs/heads/${branchName}`;
-  let remoteHead;
+  let remoteBranchExists = false;
   try {
     const remoteTarget = options.remoteTarget || "origin";
-    const checkRemoteBranch = async () =>
-      exec.getExecOutput("git", ["ls-remote", "--heads", remoteTarget, ref], {
-        ...(cwd ? { cwd } : {}),
-        ...(options.gitAuthEnv ? { env: options.gitAuthEnv } : {}),
-      });
+    const checkRemoteBranch = async () => exec.getExecOutput("git", ["ls-remote", "--heads", remoteTarget, branchName], cwd ? { cwd } : {});
     let checkResult;
     if (options.remoteToken) {
       checkResult = await withGitHubHostToken(options.remoteToken, checkRemoteBranch, cwd);
@@ -660,26 +660,70 @@ async function handleRemoteBranchCollision(branchName, preserveBranchName, optio
       checkResult = await checkRemoteBranch();
     }
     options.assertTransportUnchanged?.();
-    remoteHead = checkResult.stdout
-      .trim()
-      .split("\n")
-      .map(line => line.split("\t"))
-      .find(([, name]) => name === ref)?.[0];
+    const { stdout } = checkResult;
+    if (stdout.trim()) {
+      remoteBranchExists = true;
+    }
   } catch (checkError) {
     options.assertTransportUnchanged?.();
-    throw checkError;
+    core.info(`Remote branch check failed (non-fatal): ${getErrorMessage(checkError)}`);
   }
 
-  if (!remoteHead) {
-    return { branch: branchName };
+  if (!remoteBranchExists) {
+    return branchName;
   }
 
   if (preserveBranchName) {
-    if (!options.recreateRef) {
-      throw new Error(`Remote branch "${branchName}" already exists and preserve-branch-name is enabled. ` + `Set recreate-ref: true to replace the remote ref, or disable preserve-branch-name to allow renaming the branch.`);
+    const { recreateRef, githubClient, owner, repo } = options;
+    if (!recreateRef) {
+      // preserve-branch-name asked us to keep the exact branch name, but
+      // recreate-ref is not enabled, so we cannot silently destroy the
+      // existing remote ref. Surface an error so the caller falls back to the
+      // configured fallback (e.g. opening an issue).
+      throw new Error(
+        `Remote branch "${branchName}" already exists and preserve-branch-name is enabled. ` + `Set recreate-ref: true to force-delete and recreate the remote ref, or disable ` + `preserve-branch-name to allow renaming the branch.`
+      );
     }
-    core.warning(`Remote branch ${branchName} already exists - reusing it (recreate-ref enabled)`);
-    return { branch: branchName, expectedRemoteHead: remoteHead };
+    // Reuse the existing branch by deleting the remote ref so the subsequent
+    // push recreates it from the local HEAD (force-push semantics). This is the
+    // intended behavior when recreate-ref is enabled for long-lived
+    // reusable branches whose previous PR was merged.
+    if (!githubClient || !owner || !repo) {
+      throw new Error(
+        `Remote branch "${branchName}" already exists and recreate-ref is enabled, ` +
+          `but no GitHub client was provided to delete the existing remote ref. This is an ` +
+          `internal error: the caller must pass githubClient, owner, and repo to reuse the branch.`
+      );
+    }
+    core.warning(`Remote branch ${branchName} already exists - reusing it (recreate-ref enabled, force-deleting remote ref)`);
+    let deleteBlocked = false;
+    try {
+      options.assertTransportUnchanged?.();
+      await githubClient.rest.git.deleteRef({ owner, repo, ref: `heads/${branchName}` });
+      core.info(`Deleted remote branch ${branchName} to reuse it`);
+    } catch (deleteError) {
+      options.assertTransportUnchanged?.();
+      /** @type {any} */
+      const err = deleteError;
+      const status = err && typeof err === "object" ? err.status : undefined;
+      const message = err && typeof err === "object" ? String(err.message || "") : "";
+      // 422 "Reference does not exist" can happen if the branch was deleted concurrently;
+      // treat that as success and continue.
+      if (status === 422 && /Reference does not exist/i.test(message)) {
+        core.info(`Remote branch ${branchName} was already deleted concurrently; continuing`);
+      } else if (status === 422 && (/Cannot delete this branch/i.test(message) || /Repository rule violations/i.test(message))) {
+        // A branch protection rule (e.g. a ruleset that blocks deletion) prevented
+        // the delete. Fall back gracefully by appending a random suffix to the branch
+        // name rather than failing hard, so a PR can still be created.
+        core.warning(`Remote branch "${branchName}" cannot be deleted due to branch protection rules (recreate-ref blocked). ` + `Falling back to rename with random suffix.`);
+        deleteBlocked = true;
+      } else {
+        throw new Error(`Failed to delete existing remote branch "${branchName}" for reuse with recreate-ref: ${message || getErrorMessage(err)}`, { cause: err });
+      }
+    }
+    if (!deleteBlocked) {
+      return branchName;
+    }
   }
 
   core.warning(`Remote branch ${branchName} already exists - appending random suffix`);
@@ -689,53 +733,7 @@ async function handleRemoteBranchCollision(branchName, preserveBranchName, optio
   // Rename local branch
   await exec.exec("git", ["branch", "-m", oldBranch, renamedBranch], cwd ? { cwd } : {});
   core.info(`Renamed branch to ${renamedBranch}`);
-  return { branch: renamedBranch };
-}
-
-/**
- * Publish the `artifacts` of a create_pull_request message on the newly created
- * pull request. Failures are reported per artifact and never fail the pull request.
- * @param {Record<string, any>[]} artifacts
- * @param {{ client: any, pullNumber: number, headSha: string | undefined, itemRepo: string, temporaryId: string | null, resolvedTemporaryIds?: Record<string, any>, artifactPolicy?: Record<string, any> }} target
- * @returns {Promise<Array<{ name: string, success: boolean, url?: string, number?: number, error?: string }>>}
- */
-async function publishCreatedPullRequestArtifacts(artifacts, { client, pullNumber, headSha, itemRepo, temporaryId, resolvedTemporaryIds, artifactPolicy }) {
-  if (artifacts.length === 0) return [];
-  const skipAll = error => {
-    core.warning(`Pull request #${pullNumber} was created, but its artifacts were not published: ${error}`);
-    return artifacts.map(artifact => ({ name: typeof artifact?.name === "string" ? artifact.name : "", success: false, error }));
-  };
-  const detectionConclusion = getEffectiveDetectionConclusion(process.env.GH_AW_DETECTION_CONCLUSION, process.env.GH_AW_DETECTION_REASON);
-  if (detectionConclusion !== "success") return skipAll("pull request artifacts require a successful threat detection conclusion");
-  if (itemRepo.toLowerCase() !== `${context.repo.owner}/${context.repo.repo}`.toLowerCase()) return skipAll("pull request artifacts are only supported in the workflow repository");
-  if (typeof headSha !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(headSha)) return skipAll("the pull request head commit is unavailable");
-
-  const tempIdMap = new Map(Object.entries(resolvedTemporaryIds || {}));
-  if (temporaryId) tempIdMap.set(normalizeTemporaryId(temporaryId), { repo: itemRepo, number: pullNumber });
-
-  const results = [];
-  for (const artifact of artifacts) {
-    const name = typeof artifact?.name === "string" ? artifact.name : "";
-    try {
-      const references = extractTemporaryIdReferences({ body: artifact?.content });
-      if ([...references].some(reference => !tempIdMap.has(reference))) {
-        results.push({ name, success: false, error: "artifact contains unresolved temporary ID references" });
-        continue;
-      }
-      const content = typeof artifact?.content === "string" ? replaceTemporaryIdReferences(artifact.content, tempIdMap, itemRepo) : artifact?.content;
-      /** @type {Record<string, any>} */
-      const result = await publishPullRequestArtifact({ ...artifact, content }, false, artifactPolicy || {}, { pullNumber, headSha, client });
-      if (result.success) {
-        results.push({ name, success: true, ...(result.url ? { url: result.url } : {}), ...(Number.isSafeInteger(result.artifact?.identifier) ? { number: result.artifact.identifier } : {}) });
-      } else {
-        results.push({ name, success: false, error: result.error || result.reason || "artifact was not published" });
-      }
-    } catch (error) {
-      core.warning(`Failed to publish pull request artifact: ${getErrorMessage(error)}`);
-      results.push({ name, success: false, error: "artifact publication failed" });
-    }
-  }
-  return results;
+  return renamedBranch;
 }
 
 /**
@@ -954,12 +952,11 @@ async function main(config = {}) {
   // When target-repo: "*" is configured and repos are checked out into subdirectories,
   // the checkout_mapping tells us where each repo lives on disk.
   const checkoutMapping = config.checkout_mapping || null;
-  const independentFallback = Boolean(checkoutMapping || config.scoped_checkout_mapping);
 
-  // Create checkout manager for multi-repo support (fallback for unmapped repositories)
+  // Create checkout manager for multi-repo support (fallback when no checkout_mapping)
   // Token is available via GITHUB_TOKEN environment variable (set by the workflow job)
   const checkoutToken = process.env.GITHUB_TOKEN;
-  const checkoutManager = checkoutToken ? createCheckoutManager(checkoutToken, { defaultBaseBranch: configBaseBranch, independentAuth: independentFallback }) : null;
+  const checkoutManager = checkoutToken ? createCheckoutManager(checkoutToken, { defaultBaseBranch: configBaseBranch }) : null;
 
   // Log multi-repo support status
   if (checkoutMapping) {
@@ -976,7 +973,7 @@ async function main(config = {}) {
    * @param {Object} resolvedTemporaryIds - Map of temporary IDs to {repo, number}
    * @returns {Promise<Object>} Result with success/error status and PR details
    */
-  // Trace map: init invocation; limt count limit; tmpi invalid temporary ID; artf invalid artifacts;
+  // Trace map: init invocation; limt count limit; tmpi invalid temporary ID;
   // repo invalid repo; head head repo; base base override; pack object pack;
   // miss missing patch; alwe allow empty; flim patch file limit; pgen patch generation failed;
   // size oversized patch; deny/fall/revw protection deny/fallback/review; noop empty patch;
@@ -1025,31 +1022,9 @@ async function main(config = {}) {
     if (!repoResult.success) {
       trace("repo");
       core.warning(`Skipping pull request: ${repoResult.error}`);
-      return repoResult;
+      return { success: false, error: repoResult.error };
     }
     const { repo: itemRepo, repoParts } = repoResult;
-
-    /** @type {Record<string, any>[]} */
-    let pullRequestArtifacts = [];
-    if (pullRequestItem.artifacts !== undefined) {
-      let maxArtifacts;
-      try {
-        maxArtifacts = maxPullRequestArtifacts(config);
-      } catch (error) {
-        trace("artf");
-        return { success: false, error: getErrorMessage(error) };
-      }
-      if (!Array.isArray(pullRequestItem.artifacts) || pullRequestItem.artifacts.length > maxArtifacts) {
-        trace("artf");
-        const error =
-          maxArtifacts === 0
-            ? `${ERR_VALIDATION}: create_pull_request: pull request artifacts are disabled by max-artifacts; omit artifacts`
-            : `${ERR_VALIDATION}: create_pull_request: artifacts must be an array of at most ${maxArtifacts} item(s) (max-artifacts)`;
-        core.warning(`Skipping create_pull_request: ${error}`);
-        return { success: false, error };
-      }
-      pullRequestArtifacts = pullRequestItem.artifacts;
-    }
 
     // Determine the patch and bundle file paths. The MCP server sets these on
     // the entry it writes, but the validation step strips them as a defense
@@ -1085,17 +1060,16 @@ async function main(config = {}) {
       }
       core.info(`Resolved head repository: ${pushRepo}`);
     }
-    const headRepo = pushRepo.toLowerCase() === itemRepo.toLowerCase() ? undefined : pushRepo;
-    const pushRemoteUrl = headRepo ? `${(process.env.GITHUB_SERVER_URL || "https://github.com").replace(/\/+$/, "")}/${headRepo}.git` : "";
-    const getPullRequestHeadRef = branch => (headRepo ? `${pushRepoParts.owner}:${branch}` : branch);
+    const pushRemoteUrl = pushRepo.toLowerCase() === itemRepo.toLowerCase() ? "" : `${(process.env.GITHUB_SERVER_URL || "https://github.com").replace(/\/+$/, "")}/${pushRepo}.git`;
+    const getPullRequestHeadRef = branch => (pushRepo.toLowerCase() === itemRepo.toLowerCase() ? branch : `${pushRepoParts.owner}:${branch}`);
 
     // Resolve base branch for this target repository
     // Use config value if set, otherwise resolve dynamically for the specific target repo
     // Dynamic resolution is needed for issue_comment events on PRs where the base branch
     // is not available in GitHub Actions expressions and requires an API call
     // NOTE: Must be resolved before checkout so cross-repo checkout uses the correct branch
-    const { branch: defaultBaseBranch, resolved: baseResolved } = configBaseBranch ? { branch: configBaseBranch, resolved: true } : await resolveBaseBranch(repoParts);
-    let baseBranch = defaultBaseBranch;
+    let baseBranch = configBaseBranch || (await getBaseBranch(repoParts));
+    const defaultBaseBranch = baseBranch;
 
     // Stacked pull request metadata declared by the agent (position/root/dependencies).
     const stackMetadata = parseStackMetadata(pullRequestItem);
@@ -1109,7 +1083,6 @@ async function main(config = {}) {
     // base branch belongs to a pull request created earlier in this same run (a stacked pull request).
     if (typeof pullRequestItem.base === "string" && pullRequestItem.base.trim() !== "") {
       trace("base");
-      const branchRejection = baseResolved ? { errorCode: SAFE_OUTPUT_CONTRACT_TARGET_BRANCH } : {};
       const requestedBaseBranchRaw = pullRequestItem.base.trim();
       const requestedBaseBranchForLog = JSON.stringify(requestedBaseBranchRaw);
       core.info(`Base branch override requested: ${requestedBaseBranchForLog}`);
@@ -1122,7 +1095,7 @@ async function main(config = {}) {
         const isStackedRequest = requestedBaseBranchRaw !== defaultBaseBranch;
         if (isStackedRequest && !stackedPullRequestsEnabled) {
           core.warning(`Rejecting base branch override ${requestedBaseBranchForLog}: stacked pull requests are disabled`);
-          return { success: false, ...branchRejection, error: stackedDisabledError(requestedBaseBranchRaw, defaultBaseBranch) };
+          return { success: false, error: stackedDisabledError(requestedBaseBranchRaw, defaultBaseBranch) };
         }
 
         // Branch created by an earlier pull request in this run: the branch name may have been
@@ -1137,7 +1110,6 @@ async function main(config = {}) {
           core.warning(`Rejecting base branch override ${requestedBaseBranchForLog}: allowed-base-branches is not configured`);
           return {
             success: false,
-            ...branchRejection,
             error: "Base branch override is not allowed. Configure safe-outputs.create-pull-request.allowed-base-branches to allow per-run base overrides.",
           };
         } else {
@@ -1146,7 +1118,6 @@ async function main(config = {}) {
             core.warning(`Rejecting base branch override ${requestedBaseBranchForLog}: sanitization resulted in empty branch name`);
             return {
               success: false,
-              ...branchRejection,
               error: `Invalid base branch override: sanitization resulted in empty string (original: "${requestedBaseBranchRaw}")`,
             };
           }
@@ -1154,7 +1125,6 @@ async function main(config = {}) {
             core.warning(`Rejecting base branch override ${requestedBaseBranchForLog}: sanitized value '${requestedBaseBranch}' does not match original`);
             return {
               success: false,
-              ...branchRejection,
               error: `Invalid base branch override: contains invalid characters (original: "${requestedBaseBranchRaw}", normalized: "${requestedBaseBranch}")`,
             };
           }
@@ -1163,7 +1133,6 @@ async function main(config = {}) {
             core.warning(`Rejecting base branch override ${requestedBaseBranchSafeForLog}: does not match allowed patterns (${Array.from(allowedBaseBranches).join(", ")})`);
             return {
               success: false,
-              ...branchRejection,
               error: `Base branch override '${requestedBaseBranch}' is not allowed. Allowed patterns: ${Array.from(allowedBaseBranches).join(", ")}`,
             };
           }
@@ -1188,37 +1157,36 @@ async function main(config = {}) {
     // 3. createCheckoutManager: dynamic git remote switching (legacy allowed-repos)
     /** @type {any} */
     let repoCwd = undefined;
-    let usedCheckoutFallback = false;
     const workflowRepo = process.env.GITHUB_REPOSITORY || "";
     const isTargetingDifferentRepo = itemRepo && itemRepo.toLowerCase() !== workflowRepo.toLowerCase();
-    const selectedPath = config.scoped_checkout_mapping?.[itemRepo.toLowerCase()];
 
-    if (itemRepo) {
+    if (isTargetingDifferentRepo && checkoutMapping) {
+      // Use checkout mapping to find the subdirectory for this repo
       const targetLower = itemRepo.toLowerCase();
-      const mappedPath = selectedPath ?? (isTargetingDifferentRepo ? checkoutMapping?.[targetLower] : undefined);
-      if (mappedPath !== undefined) {
-        try {
-          repoCwd = resolveMappedCheckout(itemRepo, mappedPath) || undefined;
-        } catch (error) {
-          return { success: false, error: getErrorMessage(error) };
+      const mappedPath = checkoutMapping[targetLower];
+      if (mappedPath) {
+        const absolutePath = require("path").resolve(process.env.GITHUB_WORKSPACE || process.cwd(), mappedPath);
+        repoCwd = absolutePath;
+        core.info(`Using checkout mapping: ${itemRepo} -> ${mappedPath}`);
+      } else {
+        // Repo not in mapping; try scanning workspace
+        const checkoutResult = findRepoCheckout(itemRepo, process.env.GITHUB_WORKSPACE, { allowedRepos: [...allowedRepos] });
+        if (checkoutResult.success) {
+          repoCwd = checkoutResult.path;
+          core.info(`Found checkout for ${itemRepo} via workspace scan at: ${repoCwd}`);
+        } else {
+          core.warning(`Repository ${itemRepo} not found in checkout mapping or workspace`);
+          return {
+            success: false,
+            error: checkoutResult.error,
+          };
         }
-        if (repoCwd) core.info(`Using checkout mapping: ${itemRepo} -> ${mappedPath}`);
       }
-    }
-    if (isTargetingDifferentRepo && !repoCwd) {
+    } else if (isTargetingDifferentRepo && !checkoutMapping) {
       // Legacy path: use findRepoCheckout first, fall back to dynamic checkout manager
       const checkoutResult = findRepoCheckout(itemRepo, process.env.GITHUB_WORKSPACE, { allowedRepos: [...allowedRepos] });
       if (checkoutResult.success) {
         repoCwd = checkoutResult.path;
-        if (selectedPath !== undefined) {
-          try {
-            const relative = require("path").relative(process.env.GITHUB_WORKSPACE || process.cwd(), repoCwd);
-            repoCwd = resolveMappedCheckout(itemRepo, relative) || undefined;
-            if (!repoCwd) return { success: false, error: `Discovered checkout for '${itemRepo}' is missing or unsafe` };
-          } catch (error) {
-            return { success: false, error: getErrorMessage(error) };
-          }
-        }
         core.info(`Found checkout for ${itemRepo} at: ${repoCwd}`);
       } else if (checkoutManager) {
         // Fall back to dynamic remote switching (changes git remote in workspace root)
@@ -1230,44 +1198,16 @@ async function main(config = {}) {
             error: `Failed to checkout repository ${itemRepo}: ${switchResult.error}`,
           };
         }
-        usedCheckoutFallback = independentFallback;
         if (switchResult.switched) {
           core.info(`Switched checkout to repository: ${itemRepo} (dynamic remote switch)`);
         }
       } else {
-        if (checkoutMapping || config.scoped_checkout_mapping) {
-          return { success: false, error: `Repository '${itemRepo}' not found in workspace and no checkout manager available` };
-        }
+        // No checkout found and no checkout manager available.
+        // Proceed without repoCwd — if a patch/bundle is required it will fail at apply time;
+        // if allow_empty is set the PR can still be created via API alone.
         core.warning(`Repository '${itemRepo}' not found in workspace and no checkout manager available; proceeding from workspace root`);
       }
     }
-    if (selectedPath !== undefined && !isTargetingDifferentRepo && !repoCwd) {
-      try {
-        if (!resolveMappedCheckout(itemRepo, ".")) return { success: false, error: `Checkout for '${itemRepo}' is missing or unsafe` };
-      } catch (error) {
-        return { success: false, error: getErrorMessage(error) };
-      }
-    }
-    const fallbackGitAuthEnv = () => {
-      if (!usedCheckoutFallback) return undefined;
-      const remoteUrl = `${(process.env.GITHUB_SERVER_URL || "https://github.com").replace(/\/+$/, "")}/${itemRepo}.git`;
-      let cwd;
-      try {
-        cwd = fs.realpathSync(process.cwd());
-      } catch {
-        throw new Error(`${ERR_VALIDATION}: Unable to resolve the current checkout`);
-      }
-      if (resolveMappedCheckout(itemRepo, ".", remoteUrl) !== cwd) {
-        throw new Error(`${ERR_VALIDATION}: Selected checkout for '${itemRepo}' is missing; refusing remote access`);
-      }
-      /** @type {Record<string, string>} */
-      const env = {};
-      for (const [key, value] of Object.entries(getIndependentGitAuthEnv(remoteUrl, checkoutToken || ""))) {
-        if (value !== undefined) env[key] = value;
-      }
-      return env;
-    };
-    const fetchForTarget = (/** @type {string[]} */ args) => (usedCheckoutFallback ? exec.exec("git", args, { env: fallbackGitAuthEnv() }) : exec.exec("git", args));
 
     // If we have a repoCwd (subdirectory checkout), change process cwd for git operations
     const originalCwd = process.cwd();
@@ -1415,8 +1355,7 @@ async function main(config = {}) {
         }
 
         if (!fallbackAsIssue) {
-          const isFileLimit = error instanceof Error && "code" in error && error.code === SAFE_OUTPUT_CONTRACT_PATCH_FILES;
-          return { success: false, ...(isFileLimit ? { errorCode: SAFE_OUTPUT_CONTRACT_PATCH_FILES } : {}), error: errorMessage };
+          return { success: false, error: errorMessage };
         }
 
         // Surface the limit error in a fallback issue so it appears in the agent failure
@@ -1519,7 +1458,7 @@ async function main(config = {}) {
             return { success: true, staged: true };
           }
 
-          return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_PATCH_SIZE, error: message };
+          return { success: false, error: message };
         }
 
         core.info("Patch size validation passed");
@@ -1545,7 +1484,7 @@ async function main(config = {}) {
               ? `Cannot create pull request: patch modifies files outside the allowed-files list (${filesStr}). Add the files to the allowed-files configuration field or remove them from the patch.`
               : `Cannot create pull request: patch modifies protected files (${filesStr}). Add them to the allowed-files configuration field or set protected-files: fallback-to-issue to create a review issue instead.`;
           core.error(message);
-          return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_FILE_PROTECTION, error: message };
+          return { success: false, error: message };
         }
         if (protection.action === "fallback") {
           trace("fall");
@@ -1566,7 +1505,7 @@ async function main(config = {}) {
         switch (ifNoChanges) {
           case "error":
             trace("nerr");
-            return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_EMPTY_PATCH, error: "No changes to push - failing as configured by if-no-changes: error" };
+            return { success: false, error: "No changes to push - failing as configured by if-no-changes: error" };
 
           case "ignore":
             trace("ignr");
@@ -1955,104 +1894,6 @@ async function main(config = {}) {
         return { success: false, error };
       }
 
-      /** @type {{branch: string, expectedRemoteHead?: string} | undefined} */
-      let pushTarget;
-      let existingPullRequest;
-      let bundleProtectionBaseCommit;
-      let recoveredSignedCommit = false;
-      const checkAppliedBundleProtection = async baseCommit => {
-        if (!baseCommit) throw new Error(`${SAFE_OUTPUT_CONTRACT_FILE_PROTECTION}: Cannot verify bundle file protection without a pinned base commit`);
-        const diffResult = await exec.getExecOutput("git", ["diff", "--name-only", "--no-renames", "-z", `${baseCommit}..HEAD`]);
-        if (diffResult.exitCode !== 0 || typeof diffResult.stdout !== "string") {
-          throw new Error(`${SAFE_OUTPUT_CONTRACT_FILE_PROTECTION}: Could not verify bundle file-protection changes against ${baseCommit}`);
-        }
-        const actualFiles = diffResult.stdout.split("\0").filter(Boolean);
-        if (actualFiles.length === 0) return;
-        const protection = checkFileProtectionPostApply(actualFiles, {
-          ...config,
-          protected_files_policy: config.protected_files_policy ?? "request_review",
-        });
-        if (protection.action === "deny") {
-          throw new Error(`SECURITY: Bundle file-protection check denied changes: ${protection.files.join(", ")}`);
-        }
-        if (protection.action === "fallback") {
-          manifestProtectionFallback = [...new Set([...(manifestProtectionFallback || []), ...protection.files])];
-          core.warning(`Post-apply bundle protection triggered (fallback-to-issue): ${protection.files.join(", ")}`);
-        }
-        if (protection.action === "request_review") {
-          manifestProtectionRequestReview = [...new Set([...(manifestProtectionRequestReview || []), ...protection.files])];
-          core.warning(`Post-apply bundle protection triggered (request_review): ${protection.files.join(", ")}`);
-        }
-      };
-      const checkExistingPullRequest = async (expectedRemoteHead, previousRemoteHead) =>
-        findReusablePullRequest({
-          githubClient,
-          repoParts,
-          branchName: getPullRequestHeadRef(branchName),
-          headRepo,
-          baseBranch,
-          expectedRemoteHead,
-          previousRemoteHead,
-          draft,
-          autoMerge,
-          requiresReview: Boolean(detectionCaution || manifestProtectionRequestReview?.length),
-          assertTransportUnchanged: transport.assertUnchanged,
-        });
-      const runBranchPush = async () => {
-        transport.assertUnchanged();
-        const cwd = process.cwd();
-        const gitAuthEnv = !pushRemoteUrl ? fallbackGitAuthEnv() : undefined;
-        // Keep the original lease through transient retries and bundle rewrites.
-        pushTarget ??= await handleRemoteBranchCollision(branchName, preserveBranchName, {
-          assertTransportUnchanged: transport.assertUnchanged,
-          recreateRef,
-          remoteTarget: pushRemoteUrl || "origin",
-          remoteToken: headGitHubToken,
-          gitAuthEnv,
-          cwd,
-        });
-        branchName = pushTarget.branch;
-        const expectedRemoteHead = pushTarget.expectedRemoteHead;
-        if (expectedRemoteHead !== undefined) {
-          if (manifestProtectionFallback) throw new Error("Protected changes cannot replace an existing branch; using the artifact fallback");
-          existingPullRequest = await checkExistingPullRequest(expectedRemoteHead);
-        }
-        transport.assertUnchanged();
-        const pushedSha = await pushSignedCommits({
-          assertTransportUnchanged: transport.assertUnchanged,
-          githubClient: pushGithubClient,
-          owner: pushRepoParts.owner,
-          repo: pushRepoParts.repo,
-          branch: branchName,
-          expectedRemoteHead,
-          requireAbsentBranch: expectedRemoteHead === undefined,
-          beforeBranchUpdate: expectedRemoteHead
-            ? async () => {
-                const current = await checkExistingPullRequest(expectedRemoteHead);
-                if (current?.number !== existingPullRequest?.number) throw new Error("Open pull request changed before branch replacement");
-              }
-            : undefined,
-          baseRef: `origin/${baseBranch}`,
-          cwd,
-          gitAuthEnv,
-          pushRemoteUrl,
-          pushToken: headGitHubToken,
-          runtimeCheckoutPush: !signedCommits && !configuredHeadRepo && !headGitHubToken ? { repository: itemRepo, token: config["github-token"] || process.env.GH_AW_PR_API_TOKEN || "" } : undefined,
-          signedCommits,
-          initialCommit: config.initial_commit,
-          resolvedTemporaryIds,
-          currentRepo: itemRepo,
-          validationConfig: config,
-          onRecoveredCommit: () => {
-            recoveredSignedCommit = true;
-          },
-        });
-        if (signedCommits && !pushedSha) {
-          throw new Error(`No commits were published to ${pushTarget.expectedRemoteHead ? "replace" : "create"} branch "${branchName}"`);
-        }
-        return pushedSha;
-      };
-
       // Create a new branch using git CLI, ensuring it's based on the correct base branch
 
       // First, fetch the base branch specifically (since we use shallow checkout)
@@ -2070,28 +1911,13 @@ async function main(config = {}) {
           fetchArgs = ["fetch", "--depth=1", "origin", baseBranch];
         }
       }
-      await fetchForTarget(fetchArgs);
-      if (hasBundleFile) {
-        const baseResult = await exec.getExecOutput("git", ["rev-parse", "--verify", `origin/${baseBranch}^{commit}`]);
-        bundleProtectionBaseCommit = baseResult.stdout.trim();
-        if (baseResult.exitCode !== 0 || !/^[a-f0-9]{40,64}$/i.test(bundleProtectionBaseCommit)) {
-          const error = `Could not pin destination base '${baseBranch}' for bundle file-protection validation`;
-          core.error(error);
-          return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_FILE_PROTECTION, error };
-        }
-      }
+      await exec.exec("git", fetchArgs);
 
       // Apply the patch/bundle using git CLI (skip if empty)
       // Track number of new commits pushed so we can restrict the extra empty commit
       // to branches with exactly one new commit (security: prevents use of CI trigger
       // token on multi-commit branches where workflow files may have been modified).
       let newCommitCount = 0;
-      const countNewCommits = async () => {
-        const { exitCode, stdout } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
-        const count = stdout.trim();
-        if (exitCode !== 0 || !/^\d+$/.test(count)) throw new Error("Could not count new commits");
-        return Number(count);
-      };
       let pushedCommitSha;
       if (hasBundleFile) {
         trace("bund");
@@ -2100,19 +1926,12 @@ async function main(config = {}) {
         // unlike git format-patch which flattens history and drops merge resolution content.
         core.info(`Applying changes from bundle: ${bundleFilePath}`);
         try {
-          await applyBundleToBranch(bundleFilePath, branchName, originalAgentBranch, exec, config.allow_full_history_fetch === true, fallbackGitAuthEnv());
+          await applyBundleToBranch(bundleFilePath, branchName, originalAgentBranch, exec, config.allow_full_history_fetch === true);
         } catch (bundleError) {
           trace("bfal");
           transport.assertUnchanged();
           core.error(`Failed to apply bundle: ${getErrorMessage(bundleError)}`);
           return { success: false, error: `Failed to apply bundle: ${getErrorMessage(bundleError)}` };
-        }
-        try {
-          await checkAppliedBundleProtection(bundleProtectionBaseCommit);
-        } catch (protectionError) {
-          const error = getErrorMessage(protectionError);
-          core.error(error);
-          return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_FILE_PROTECTION, error };
         }
 
         // Push the commits from the bundle to the remote branch
@@ -2120,16 +1939,47 @@ async function main(config = {}) {
         // fallback issue can include a compare URL.  Genuine push failures are handled in
         // the catch block below.
         {
-          try {
-            pushedCommitSha = await withTransientPushRetry(() => {
-              trace("push");
-              return runBranchPush();
+          const forkCwd = process.cwd();
+          const runBundlePush = async () => {
+            trace("push");
+            transport.assertUnchanged();
+            branchName = await handleRemoteBranchCollision(branchName, preserveBranchName, {
+              assertTransportUnchanged: transport.assertUnchanged,
+              recreateRef,
+              githubClient: pushGithubClient,
+              owner: pushRepoParts.owner,
+              repo: pushRepoParts.repo,
+              remoteTarget: pushRemoteUrl || "origin",
+              remoteToken: headGitHubToken,
+              cwd: forkCwd,
             });
+
+            transport.assertUnchanged();
+            return pushSignedCommits({
+              assertTransportUnchanged: transport.assertUnchanged,
+              githubClient: pushGithubClient,
+              owner: pushRepoParts.owner,
+              repo: pushRepoParts.repo,
+              branch: branchName,
+              baseRef: `origin/${baseBranch}`,
+              cwd: forkCwd,
+              pushRemoteUrl,
+              pushToken: headGitHubToken,
+              signedCommits,
+              initialCommit: config.initial_commit,
+              resolvedTemporaryIds,
+              currentRepo: itemRepo,
+              validationConfig: config,
+            });
+          };
+          try {
+            pushedCommitSha = await withTransientPushRetry(runBundlePush);
             core.info("Changes pushed to branch (from bundle)");
 
             // Count new commits on PR branch relative to base
             try {
-              newCommitCount = await countNewCommits();
+              const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
+              newCommitCount = parseInt(countStr.trim(), 10);
               core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
             } catch {
               core.info("Could not count new commits - extra empty commit will be skipped");
@@ -2146,15 +1996,34 @@ async function main(config = {}) {
               trace("sign");
               core.warning("Signed push rejected merge commit topology from bundle; rewriting branch and retrying signed push");
               try {
-                const selectedParent = await rewriteBundleBranchAsSingleCommit(baseBranch, exec, bundleFilePath, {
+                await rewriteBundleBranchAsSingleCommit(baseBranch, exec, bundleFilePath, {
                   excludedFiles: getExcludedFiles(config),
                 });
-                await checkAppliedBundleProtection(selectedParent);
-                pushedCommitSha = await runBranchPush();
+                const runRetryPush = async () => {
+                  transport.assertUnchanged();
+                  return pushSignedCommits({
+                    assertTransportUnchanged: transport.assertUnchanged,
+                    githubClient: pushGithubClient,
+                    owner: pushRepoParts.owner,
+                    repo: pushRepoParts.repo,
+                    branch: branchName,
+                    baseRef: `origin/${baseBranch}`,
+                    cwd: forkCwd,
+                    pushRemoteUrl,
+                    pushToken: headGitHubToken,
+                    signedCommits,
+                    initialCommit: config.initial_commit,
+                    resolvedTemporaryIds,
+                    currentRepo: itemRepo,
+                    validationConfig: config,
+                  });
+                };
+                pushedCommitSha = await runRetryPush();
                 core.info("Changes pushed to branch after bundle rewrite retry");
 
                 try {
-                  newCommitCount = await countNewCommits();
+                  const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
+                  newCommitCount = parseInt(countStr.trim(), 10);
                   core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
                 } catch {
                   core.info("Could not count new commits - extra empty commit will be skipped");
@@ -2170,15 +2039,6 @@ async function main(config = {}) {
               trace("bper");
               core.error(`Git push failed: ${getErrorMessage(pushError)}`);
 
-              if (pushError instanceof SignedCommitPublicationUnconfirmed) {
-                return {
-                  success: false,
-                  operation_outcome: "indeterminate",
-                  errorCode: "signed_commit_publication_indeterminate",
-                  error: pushError.message,
-                  error_type: "push_failed",
-                };
-              }
               if (manifestProtectionFallback) {
                 // Push failed specifically for a protected-file modification. Don't create
                 // a generic push-failed issue — fall through to the manifestProtectionFallback
@@ -2266,7 +2126,7 @@ async function main(config = {}) {
           core.info(`Using base_commit embedded in the patch for patch apply: ${recordedBaseCommit}`);
           try {
             try {
-              await fetchForTarget(["fetch", "origin", recordedBaseCommit, "--depth=1"]);
+              await exec.exec("git", ["fetch", "origin", recordedBaseCommit, "--depth=1"]);
             } catch (fetchError) {
               core.info(`Note: could not fetch base commit ${recordedBaseCommit} explicitly (${getErrorMessage(fetchError)}); will verify local availability next`);
             }
@@ -2387,7 +2247,7 @@ async function main(config = {}) {
                   // In shallow clones (fetch-depth: 1) the base commit may not be locally available.
                   // Attempt to fetch it explicitly before checking whether it exists.
                   try {
-                    await fetchForTarget(["fetch", "origin", originalBaseCommit, "--depth=1"]);
+                    await exec.exec("git", ["fetch", "origin", originalBaseCommit, "--depth=1"]);
                   } catch (fetchError) {
                     // Non-fatal: the commit may already be available, or the server may not support
                     // fetching individual SHAs (e.g. some GHE configurations). Log for troubleshooting.
@@ -2488,14 +2348,47 @@ async function main(config = {}) {
           // fallback issue can include a compare URL.  Genuine push failures are handled in
           // the catch block below.
           {
+            const forkCwd = process.cwd();
+            const runPatchPush = async () => {
+              transport.assertUnchanged();
+              branchName = await handleRemoteBranchCollision(branchName, preserveBranchName, {
+                assertTransportUnchanged: transport.assertUnchanged,
+                recreateRef,
+                githubClient: pushGithubClient,
+                owner: pushRepoParts.owner,
+                repo: pushRepoParts.repo,
+                remoteTarget: pushRemoteUrl || "origin",
+                remoteToken: headGitHubToken,
+                cwd: forkCwd,
+              });
+
+              transport.assertUnchanged();
+              return pushSignedCommits({
+                assertTransportUnchanged: transport.assertUnchanged,
+                githubClient: pushGithubClient,
+                owner: pushRepoParts.owner,
+                repo: pushRepoParts.repo,
+                branch: branchName,
+                baseRef: `origin/${baseBranch}`,
+                cwd: forkCwd,
+                pushRemoteUrl,
+                pushToken: headGitHubToken,
+                signedCommits,
+                initialCommit: config.initial_commit,
+                resolvedTemporaryIds,
+                currentRepo: itemRepo,
+                validationConfig: config,
+              });
+            };
             try {
-              pushedCommitSha = await withTransientPushRetry(runBranchPush);
+              pushedCommitSha = await withTransientPushRetry(runPatchPush);
               core.info("Changes pushed to branch");
 
               // Count new commits on PR branch relative to base, used to restrict
               // the extra empty CI-trigger commit to exactly 1 new commit.
               try {
-                newCommitCount = await countNewCommits();
+                const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
+                newCommitCount = parseInt(countStr.trim(), 10);
                 core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
               } catch {
                 // Non-fatal - newCommitCount stays 0, extra empty commit will be skipped
@@ -2507,15 +2400,6 @@ async function main(config = {}) {
               // Push failed - create fallback issue instead of PR (if fallback is enabled)
               core.error(`Git push failed: ${getErrorMessage(pushError)}`);
 
-              if (pushError instanceof SignedCommitPublicationUnconfirmed) {
-                return {
-                  success: false,
-                  operation_outcome: "indeterminate",
-                  errorCode: "signed_commit_publication_indeterminate",
-                  error: pushError.message,
-                  error_type: "push_failed",
-                };
-              }
               if (manifestProtectionFallback) {
                 // Push failed specifically for a protected-file modification. Don't create
                 // a generic push-failed issue — fall through to the manifestProtectionFallback
@@ -2641,12 +2525,45 @@ async function main(config = {}) {
               await exec.exec("git", ["commit", "--allow-empty", "-m", "Initialize"]);
               core.info("Created empty commit");
 
-              pushedCommitSha = await runBranchPush();
+              const forkCwd = process.cwd();
+              const runEmptyPush = async () => {
+                transport.assertUnchanged();
+                branchName = await handleRemoteBranchCollision(branchName, preserveBranchName, {
+                  assertTransportUnchanged: transport.assertUnchanged,
+                  recreateRef,
+                  githubClient: pushGithubClient,
+                  owner: pushRepoParts.owner,
+                  repo: pushRepoParts.repo,
+                  remoteTarget: pushRemoteUrl || "origin",
+                  remoteToken: headGitHubToken,
+                  cwd: forkCwd,
+                });
+
+                transport.assertUnchanged();
+                return pushSignedCommits({
+                  assertTransportUnchanged: transport.assertUnchanged,
+                  githubClient: pushGithubClient,
+                  owner: pushRepoParts.owner,
+                  repo: pushRepoParts.repo,
+                  branch: branchName,
+                  baseRef: `origin/${baseBranch}`,
+                  cwd: forkCwd,
+                  pushRemoteUrl,
+                  pushToken: headGitHubToken,
+                  signedCommits,
+                  initialCommit: config.initial_commit,
+                  resolvedTemporaryIds,
+                  currentRepo: itemRepo,
+                  validationConfig: config,
+                });
+              };
+              pushedCommitSha = await runEmptyPush();
               core.info("Empty branch pushed successfully");
 
               // Count new commits (will be 1 from the Initialize commit)
               try {
-                newCommitCount = await countNewCommits();
+                const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
+                newCommitCount = parseInt(countStr.trim(), 10);
                 core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
               } catch {
                 // Non-fatal - newCommitCount stays 0, extra empty commit will be skipped
@@ -2655,16 +2572,6 @@ async function main(config = {}) {
             } catch (pushError) {
               trace("eper");
               transport.assertUnchanged();
-              if (pushError instanceof SignedCommitPublicationUnconfirmed) {
-                core.error(`Git push failed: ${pushError.message}`);
-                return {
-                  success: false,
-                  operation_outcome: "indeterminate",
-                  errorCode: "signed_commit_publication_indeterminate",
-                  error: pushError.message,
-                  error_type: "push_failed",
-                };
-              }
               const error = `Failed to push empty branch: ${getErrorMessage(pushError)}`;
               core.error(error);
               return {
@@ -2680,7 +2587,7 @@ async function main(config = {}) {
             switch (ifNoChanges) {
               case "error":
                 trace("nerr");
-                return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_EMPTY_PATCH, error: "No changes to apply - failing as configured by if-no-changes: error" };
+                return { success: false, error: "No changes to apply - failing as configured by if-no-changes: error" };
 
               case "ignore":
                 trace("ignr");
@@ -2876,34 +2783,19 @@ async function main(config = {}) {
           throw new Error(`Pull request body exceeds GitHub's maximum length of ${MAX_GITHUB_BODY_LENGTH} characters`);
         }
         transport.assertUnchanged();
-        if (existingPullRequest) {
-          let converged = false;
-          for (let attempt = 0; attempt < 5; attempt++) {
-            const current = await checkExistingPullRequest(pushedCommitSha, existingPullRequest.head.sha);
-            if (current?.number !== existingPullRequest.number) throw new Error("Open pull request changed after branch replacement");
-            if (current.head.sha === pushedCommitSha) {
-              converged = true;
-              break;
-            }
-            if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 200));
-          }
-          if (!converged) throw new Error("Pull request head did not converge after branch replacement");
-        }
-        const { data: pullRequest, reused } = await createOrUpdatePullRequest({
+        const { data: pullRequest } = await createOrUpdatePullRequest({
           assertTransportUnchanged: transport.assertUnchanged,
           githubClient,
           repoParts,
           title,
           body,
           branchName: getPullRequestHeadRef(branchName),
-          headRepo,
-          disableMaintainerEdits: Boolean(headRepo && headGitHubToken),
+          headRepo: pushRepo.toLowerCase() === itemRepo.toLowerCase() ? undefined : pushRepo,
           baseBranch,
           draft,
-          existingPullRequest,
         });
 
-        core.info(`${reused ? "Reused" : "Created"} pull request #${pullRequest.number}: ${pullRequest.html_url}`);
+        core.info(`Created pull request #${pullRequest.number}: ${pullRequest.html_url}`);
 
         // Record this pull request so later messages in the same run can stack on top of it.
         // Both the agent-provided branch name and the effective (prefixed/salted) name are keys.
@@ -3097,7 +2989,7 @@ async function main(config = {}) {
             const searchKey = closeOlderKey ? `gh-aw-close-key: ${closeOlderKey}` : `workflow-id: ${workflowId}`;
             core.info(`Attempting to close older pull requests for ${repoParts.owner}/${repoParts.repo}#${pullRequest.number} using ${searchKey}`);
             try {
-              const closedPRs = await closeOlderPullRequests(githubClient, repoParts.owner, repoParts.repo, workflowId, { number: pullRequest.number, html_url: pullRequest.html_url }, workflowName, runUrl, callerWorkflowId, closeOlderKey);
+              const closedPRs = await closeOlderPullRequests(github, repoParts.owner, repoParts.repo, workflowId, { number: pullRequest.number, html_url: pullRequest.html_url }, workflowName, runUrl, callerWorkflowId, closeOlderKey);
               if (closedPRs.length > 0) {
                 core.info(`Closed ${closedPRs.length} older pull request(s)`);
               }
@@ -3128,18 +3020,13 @@ async function main(config = {}) {
         // Restricting to exactly 1 new commit prevents the CI trigger token being used on
         // multi-commit branches where workflow files may have been iteratively modified.
         transport.assertUnchanged();
-        const validPushedCommit = typeof pushedCommitSha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(pushedCommitSha);
-        const ciTriggerResult =
-          pullRequestArtifacts.length > 0 && !validPushedCommit
-            ? { success: false, skipped: true }
-            : await pushExtraEmptyCommit({
-                assertTransportUnchanged: transport.assertUnchanged,
-                branchName,
-                repoOwner: pushRepoParts.owner,
-                repoName: pushRepoParts.repo,
-                newCommitCount,
-                ...(recoveredSignedCommit || pullRequestArtifacts.length > 0 ? { requireExistingBranch: true, expectedRemoteHead: pushedCommitSha } : {}),
-              });
+        const ciTriggerResult = await pushExtraEmptyCommit({
+          assertTransportUnchanged: transport.assertUnchanged,
+          branchName,
+          repoOwner: pushRepoParts.owner,
+          repoName: pushRepoParts.repo,
+          newCommitCount,
+        });
         if (ciTriggerResult.success && !ciTriggerResult.skipped) {
           core.info("Extra empty commit pushed - CI checks should start shortly");
         }
@@ -3153,22 +3040,6 @@ async function main(config = {}) {
           headSha = commitSha;
         }
         const revisionStatus = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(headSha) ? "confirmed" : "unavailable";
-
-        let artifactResults;
-        try {
-          artifactResults = await publishCreatedPullRequestArtifacts(pullRequestArtifacts, {
-            client: githubClient,
-            pullNumber: pullRequest.number,
-            headSha: revisionStatus === "confirmed" ? headSha : undefined,
-            itemRepo,
-            temporaryId,
-            resolvedTemporaryIds,
-            artifactPolicy: config.artifact_policy,
-          });
-        } catch (error) {
-          core.warning(`Failed to publish pull request artifacts: ${getErrorMessage(error)}`);
-          artifactResults = pullRequestArtifacts.map(artifact => ({ name: typeof artifact?.name === "string" ? artifact.name : "", success: false, error: "artifact publication failed" }));
-        }
 
         // Return success with PR details
         trace("capt");
@@ -3186,7 +3057,6 @@ async function main(config = {}) {
           ...(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitSha) ? { commit_sha: commitSha } : {}),
           ...(revisionStatus === "confirmed" ? { head_sha: headSha } : {}),
           revision_status: revisionStatus,
-          ...(artifactResults.length > 0 ? { artifacts: artifactResults } : {}),
         };
       } catch (prError) {
         trace("pber");
@@ -3362,7 +3232,6 @@ async function main(config = {}) {
 
 module.exports = {
   main,
-  publishCreatedPullRequestArtifacts,
   getProtectedFallbackIssueFingerprint,
   enforcePullRequestLimits,
   countUniquePatchFiles,

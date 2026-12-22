@@ -591,10 +591,9 @@ function isOpenAIModelName(model) {
  * @param {any} modelsJson
  * @param {string} modelName
  * @param {string | null | undefined} [providerName]
- * @param {boolean} [exactOnly]
  * @returns {any | null}
  */
-function getCatalogModelEntry(modelsJson, modelName, providerName, exactOnly = false) {
+function getCatalogModelEntry(modelsJson, modelName, providerName) {
   const model = String(modelName || "")
     .split("?")[0]
     .toLowerCase()
@@ -631,7 +630,7 @@ function getCatalogModelEntry(modelsJson, modelName, providerName, exactOnly = f
     modelEntriesByProvider.push(modelEntriesByName);
   }
   const lookupModelNames = [model];
-  if (!exactOnly && model.endsWith("-utility")) lookupModelNames.push(model.slice(0, -"-utility".length));
+  if (model.endsWith("-utility")) lookupModelNames.push(model.slice(0, -"-utility".length));
   for (const lookupModelName of lookupModelNames) {
     for (const modelEntriesByName of modelEntriesByProvider) {
       if (!modelEntriesByName.has(lookupModelName)) continue;
@@ -640,41 +639,6 @@ function getCatalogModelEntry(modelsJson, modelName, providerName, exactOnly = f
     }
   }
   return null;
-}
-
-/**
- * @param {string} providerName
- * @param {...any} sources
- * @returns {{capabilities?: {supports: {vision: boolean}}}}
- */
-function copilotModelCapabilities(providerName, ...sources) {
-  if (!isCopilotProviderName(providerName)) return {};
-  for (const source of sources) {
-    const vision = source?.capabilities?.supports?.vision;
-    if (typeof vision === "boolean") return vision ? { capabilities: { supports: { vision: true } } } : {};
-  }
-  return {};
-}
-
-/**
- * @param {any} endpoint
- * @param {string} modelId
- * @returns {any}
- */
-function findModelMetadata(endpoint, modelId) {
-  return Array.isArray(endpoint?.model_metadata) ? endpoint.model_metadata.find(model => typeof model?.id === "string" && model.id.toLowerCase() === modelId.toLowerCase()) : null;
-}
-
-/**
- * @param {any} reflectData
- * @param {string | undefined} baseUrl
- * @param {string} modelId
- * @returns {any}
- */
-function findCopilotModelMetadata(reflectData, baseUrl, modelId) {
-  if (!baseUrl || !Array.isArray(reflectData?.endpoints)) return null;
-  const endpoints = reflectData.endpoints.filter(endpoint => endpoint?.configured === true && isCopilotProviderName(endpoint.provider) && endpointBaseUrl(endpoint) === baseUrl);
-  return endpoints.length === 1 ? findModelMetadata(endpoints[0], modelId) : null;
 }
 
 /**
@@ -968,7 +932,7 @@ function resolveOpenAICompatibleEndpointFromReflect(options) {
  * @returns {{
  *   model: string,
  *   providers: Array<{ name: string, type: "openai" | "azure" | "anthropic", baseUrl: string, wireApi?: "completions" | "responses" }>,
- *   models: Array<{ id: string, provider: string, capabilities?: { supports: { vision: boolean } } }>,
+ *   models: Array<{ id: string, provider: string }>,
  *   configuredModelNotFound?: boolean,
  * } | null}
  */
@@ -993,7 +957,7 @@ function resolveMultiProviderFromReflect(options) {
 
   /** @type {Array<{ name: string, type: "openai" | "azure" | "anthropic", baseUrl: string, wireApi?: "completions" | "responses" }>} */
   const providers = [];
-  /** @type {Array<{ id: string, provider: string, capabilities?: { supports: { vision: boolean } } }>} */
+  /** @type {Array<{ id: string, provider: string }>} */
   const models = [];
 
   // Track used provider names to avoid duplicates when multiple endpoints share the same
@@ -1067,10 +1031,7 @@ function resolveMultiProviderFromReflect(options) {
           }
           mappedConfiguredModel = `copilot-${wireApi}${suffix}/${modelId}`;
         }
-        const provider = `copilot-${wireApi}${suffix}`;
-        const modelMetadata = findModelMetadata(endpoint, modelId);
-        const capabilityCatalogEntry = getCatalogModelEntry(options?.modelsJson ?? null, modelId, "github-copilot", true);
-        models.push({ id: modelId, provider, ...copilotModelCapabilities(provider, modelMetadata, capabilityCatalogEntry) });
+        models.push({ id: modelId, provider: `copilot-${wireApi}${suffix}` });
       }
       logger(`sdk-mode(multi): split provider="${providerName}" into responses/completions modelCount=${endpointModels.length} baseUrl="${baseUrl}"`);
       continue;
@@ -1165,8 +1126,6 @@ if (typeof module !== "undefined" && module.exports) {
     fetchModelsFromUrl,
     waitForProviderListenerReady,
     getCatalogModelEntry,
-    copilotModelCapabilities,
-    findCopilotModelMetadata,
     hasAPIProxyLocalhostAlias,
     inferProviderTypeForModel,
     inferWireApiForModel,

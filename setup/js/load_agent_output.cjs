@@ -7,7 +7,7 @@ const { normalizeSafeOutputName } = require("./safe_output_names.cjs");
 
 const fs = require("fs");
 const path = require("path");
-const { normalizeRuntimeMessages, readClaimScopeContext, currentClaimHandle } = require("./work_queue_client.cjs");
+const { normalizeRuntimeMessage, readClaimScopeContext, currentClaimHandle } = require("./work_queue_claim_scope.cjs");
 
 const DIAGNOSTIC_AGENT_OUTPUT_TYPES = new Set(["noop", "report_missing_tool", "report_missing_data", "report_incomplete", "request_continuation"]);
 const TASK_COMPLETE_REGISTRATION_SIGNALS = ["not registering", "not registered", "not recognizing", "not recognized", "recognition issue", "not yet marked", "haven't marked", "tool calls are not registering"];
@@ -99,8 +99,6 @@ function truncateForLogging(content) {
  * @returns {{
  *   success: true,
  *   items: any[],
- *   rejectedReviewOutputs?: Array<Record<string, any>>,
- *   unclassifiedOutputRejected?: boolean,
  *   collectorEmptyOutputCause?: string,
  *   collectorFailureCause?: string,
  *   collectorDriverExitCode?: number,
@@ -150,7 +148,7 @@ function loadAgentOutput(options = {}) {
   // Parse the validated output JSON
   let validatedOutput;
   try {
-    validatedOutput = queueEnabled ? require("./strict_json.cjs").parseStrictJSON(outputContent) : JSON.parse(outputContent);
+    validatedOutput = queueEnabled ? require("./work_queue_codec.cjs").parseStrictJSON(outputContent) : JSON.parse(outputContent);
   } catch (error) {
     const errorMessage = `Error parsing agent output JSON: ${getErrorMessage(error)}`;
     core.error(errorMessage);
@@ -170,21 +168,21 @@ function loadAgentOutput(options = {}) {
   return {
     success: true,
     items: queueEnabled
-      ? normalizeRuntimeMessages(validatedOutput.items)
-          .map((normalized, index) => {
-            if (normalized.ok) return normalized.message;
-            const item = validatedOutput.items[index];
-            return {
-              type: item?.type,
-              ...(item && Object.hasOwn(item, "claim_handle") ? { claim_handle: item.claim_handle } : {}),
-              _claimScopeError: getErrorMessage(normalized.error),
-              _claimScopeErrorCode: normalized.error.code,
-            };
+      ? validatedOutput.items
+          .map(item => {
+            try {
+              return normalizeRuntimeMessage(item);
+            } catch (error) {
+              return {
+                type: item?.type,
+                ...(item && Object.hasOwn(item, "claim_handle") ? { claim_handle: item.claim_handle } : {}),
+                _claimScopeError: getErrorMessage(error),
+                _claimScopeErrorCode: error.code,
+              };
+            }
           })
           .filter(item => !claimHandle || (!item._claimScopeError && item.claim_handle === claimHandle))
       : validatedOutput.items,
-    ...(Array.isArray(validatedOutput.rejectedReviewOutputs) ? { rejectedReviewOutputs: validatedOutput.rejectedReviewOutputs } : {}),
-    ...(validatedOutput.unclassifiedOutputRejected === true || (!Array.isArray(validatedOutput.rejectedReviewOutputs) && validatedOutput.errors?.length > 0) ? { unclassifiedOutputRejected: true } : {}),
     ...(typeof validatedOutput.collectorEmptyOutputCause === "string" ? { collectorEmptyOutputCause: validatedOutput.collectorEmptyOutputCause } : {}),
     ...(Object.hasOwn(EMPTY_OUTPUT_FAILURE_CAUSES, validatedOutput.collectorFailureCause) ? { collectorFailureCause: validatedOutput.collectorFailureCause } : {}),
     ...(Number.isSafeInteger(validatedOutput.collectorDriverExitCode) && validatedOutput.collectorDriverExitCode >= 0 && validatedOutput.collectorDriverExitCode <= 255

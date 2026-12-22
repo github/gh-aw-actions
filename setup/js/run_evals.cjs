@@ -63,18 +63,16 @@ function isNonNegativeFiniteNumber(value) {
 }
 
 /**
- * Persist usage records keyed by (provider, model, purpose) without publishing a partial cost.
+ * Persist usage records keyed by (provider, model) without publishing a partial cost.
  * @param {unknown} usage
  * @param {string} model
  * @param {string} provider
- * @param {string} [purpose]
  */
-function recordUsage(usage, model, provider, purpose) {
+function recordUsage(usage, model, provider) {
   const tokens = readUsageTokens(usage, model, provider);
   if (!tokens) return;
-  const normalizedPurpose = typeof purpose === "string" && purpose ? purpose : undefined;
   const records = readUsageRecords();
-  const existingIndex = records.findIndex(record => record.provider === provider && record.model === model && (typeof record.purpose === "string" && record.purpose ? record.purpose : undefined) === normalizedPurpose);
+  const existingIndex = records.findIndex(record => record.provider === provider && record.model === model);
   const previous = existingIndex >= 0 ? records[existingIndex] : null;
   const pricing = findModelPricing(provider, model);
   if (!pricing) core.warning(`No pricing for Decisions model '${model}'; evals AIC cost is unavailable`);
@@ -82,7 +80,6 @@ function recordUsage(usage, model, provider, purpose) {
   const updated = {
     provider,
     model,
-    ...(normalizedPurpose !== undefined ? { purpose: normalizedPurpose } : {}),
     input_tokens: tokens.inputTokens + (previous?.input_tokens ?? 0),
     output_tokens: tokens.outputTokens + (previous?.output_tokens ?? 0),
     cache_read_tokens: tokens.cacheReadTokens + (previous?.cache_read_tokens ?? 0),
@@ -146,13 +143,12 @@ function writeEvalsExecutionEvidence(state) {
 /**
  * @param {import("./decisions_client.cjs").DecisionQuestion[]} questions
  * @param {object} input
- * @param {{model?: string, protocol?: "decisions" | "systemone", purpose?: "evals" | "routing_judge"}} [overrides]
+ * @param {{model?: string, protocol?: "decisions" | "systemone"}} [overrides]
  */
 function requestEvalsDecisions(questions, input, overrides) {
   const model = overrides?.model || resolveModelWithFallback(process.env, "GH_AW_EVALS_MODEL");
   if (!model) throw new Error("GH_AW_EVALS_MODEL is not set");
   const provider = process.env.GH_AW_DECISIONS_PROVIDER || "github-copilot";
-  const purpose = overrides?.purpose ?? "evals";
   const stripProvider = value => value.replace(/^(copilot|github-copilot|github|openai|codex)\//, "");
   const modelID = stripProvider(model);
   const resolvedModel = modelID === "evals" ? stripProvider(require("./model_aliases.json").aliases.evals[0]) : modelID;
@@ -169,7 +165,7 @@ function requestEvalsDecisions(questions, input, overrides) {
       { role: "user", content: JSON.stringify(input) },
     ],
     questions,
-    onUsage: (usage, responseModel) => recordUsage(usage, responseModel, provider, purpose),
+    onUsage: (usage, responseModel) => recordUsage(usage, responseModel, provider),
   });
 }
 

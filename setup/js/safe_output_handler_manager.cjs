@@ -14,11 +14,11 @@ const { normalizeSafeOutputConfig } = require("./safe_output_names.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { isRateLimitError } = require("./error_recovery.cjs");
 const { getStalePullRequestReason } = require("./pr_lifecycle.cjs");
-const { ERR_CONFIG, ERR_PARSE, ERR_SYSTEM, ERR_VALIDATION, SAFE_OUTPUT_CONTRACT_TARGET_REPO, SAFE_OUTPUT_E007, SAFE_OUTPUT_E099 } = require("./error_codes.cjs");
-const { classifySafeOutputResult, computeSafeOutputsStatus, isFailedProcessingResult, isReportOnlyFailureType, isSafeOutputContractError } = require("./safe_outputs_status.cjs");
+const { ERR_CONFIG, ERR_PARSE, ERR_SYSTEM, ERR_VALIDATION, SAFE_OUTPUT_E007, SAFE_OUTPUT_E099 } = require("./error_codes.cjs");
+const { classifySafeOutputResult, computeSafeOutputsStatus, isFailedProcessingResult } = require("./safe_outputs_status.cjs");
 const { buildSafeOutputDependencyPlan, checkSafeOutputDependencies } = require("./safe_output_dependencies.cjs");
-const { projectSafeOutputData, projectPullRequestArtifact, finalizeBufferedReviewExecutions, withSafeOutputInvocation, currentSafeOutputInvocation, projectAuthorization } = require("./safe_output_execution.cjs");
-const { hasUnresolvedTemporaryIds, replaceTemporaryIdReferences, replaceArtifactUrlReferences, normalizeTemporaryId, isTemporaryId, resolveIssueNumber, resolveNumberFromTemporaryId, ISSUE_TARGET_ALIASES } = require("./temporary_id.cjs");
+const { projectSafeOutputData, finalizeBufferedReviewExecutions, withSafeOutputInvocation, currentSafeOutputInvocation, projectAuthorization } = require("./safe_output_execution.cjs");
+const { hasUnresolvedTemporaryIds, replaceTemporaryIdReferences, replaceArtifactUrlReferences, normalizeTemporaryId, isTemporaryId, resolveIssueNumber, resolveNumberFromTemporaryId } = require("./temporary_id.cjs");
 const { generateMissingInfoSections } = require("./missing_info_formatter.cjs");
 const { setCollectedMissings } = require("./missing_messages_helper.cjs");
 const { writeSafeOutputSummaries } = require("./safe_output_summary.cjs");
@@ -54,8 +54,8 @@ const nodePath = require("path");
 const fs = require("fs");
 const {
   readClaimScopeContext,
+  normalizeClaimScope,
   normalizeRuntimeMessage,
-  normalizeRuntimeMessages,
   assertClaimAuthorized,
   withClaimExecution,
   withClaimOutputType,
@@ -63,15 +63,10 @@ const {
   currentClaimAssignment,
   claimIdentity,
   assertClaimIdentity,
-  appendClaimEffects,
-  withClaimEffectClients,
-  createClaimAdapterHandler,
-  createClaimEffectHandler,
-  preparedAdapterPath,
-  stageFailureNote,
-  CLAIM_EFFECT_KINDS,
-} = require("./work_queue_client.cjs");
+} = require("./work_queue_claim_scope.cjs");
+const { appendClaimEffects, withClaimEffectClients } = require("./work_queue_effect_client.cjs");
 const { normalizeSafeOutputName } = require("./safe_output_names.cjs");
+const { createClaimAdapterHandler, preparedAdapterPath } = require("./work_queue_claim_adapters.cjs");
 
 /**
  * @typedef {Function & {
@@ -92,8 +87,6 @@ const HANDLER_MAP = {
   add_security_advisory_comment: "./add_security_advisory_comment.cjs",
   create_security_advisory: "./create_security_advisory.cjs",
   create_issue: "./create_issue.cjs",
-  create_issue_artifact: "./create_issue_artifact.cjs",
-  create_pull_request_artifact: "./create_pull_request_artifact.cjs",
   add_comment: "./add_comment.cjs",
   comment_memory: "./comment_memory.cjs",
   create_discussion: "./create_discussion.cjs",
@@ -149,7 +142,7 @@ const HANDLER_MAP = {
   create_project_status_update: "./create_project_status_update.cjs",
   update_project: "./update_project.cjs",
   upload_artifact: "./upload_artifact.cjs",
-  upload_asset: "./work_queue_client.cjs",
+  upload_asset: "./work_queue_upload_assets.cjs",
   upload_code_coverage: "./upload_code_coverage.cjs",
 };
 
@@ -170,12 +163,10 @@ const CODE_PUSH_TYPES = new Set(["push_to_pull_request_branch", "create_pull_req
 
 /** @type {Set<string>} Project-safe-output handlers that should default to GH_AW_PROJECT_GITHUB_TOKEN when no per-handler github-token is configured. */
 const PROJECT_HANDLER_TYPES = new Set(["create_project", "create_project_status_update", "update_project"]);
-const MENTION_HANDLER_TYPES = new Set(["add_comment", "close_discussion", "create_discussion", "create_issue", "create_issue_artifact", "create_pull_request", "create_pull_request_review_comment", "reply_to_pull_request_review_comment"]);
+const MENTION_HANDLER_TYPES = new Set(["add_comment", "close_discussion", "create_discussion", "create_issue", "create_pull_request", "create_pull_request_review_comment", "reply_to_pull_request_review_comment"]);
 /** @type {Record<string, string>} */
 const TARGET_SELECTOR_KINDS = {
   add_comment: "issue_or_pull_request",
-  create_issue_artifact: "issue",
-  create_pull_request_artifact: "pull_request",
   update_issue: "issue",
   close_issue: "issue",
   set_issue_status: "issue",
@@ -207,14 +198,13 @@ const REPOSITORY_SELECTOR_TYPES = new Set([
 ]);
 const TEMPORARY_TARGET_FIELDS_BY_TYPE = {
   add_comment: ["item_number", "issue_number", "pr-number"],
-  add_labels: ISSUE_TARGET_ALIASES,
+  add_labels: ["item_number", "issue_number", "pr_number", "pull_number"],
   assign_milestone: ["issue_number"],
   close_issue: ["issue_number"],
   close_pull_request: ["pull_request_number"],
-  create_issue_artifact: ["issue_number"],
   merge_pull_request: ["pull_request_number"],
-  remove_labels: ISSUE_TARGET_ALIASES,
-  replace_label: ISSUE_TARGET_ALIASES,
+  remove_labels: ["item_number", "issue_number", "pr_number", "pull_number"],
+  replace_label: ["item_number", "issue_number", "pr_number", "pull_number"],
   set_issue_field: ["issue_number"],
   set_issue_type: ["issue_number"],
   set_issue_status: ["issue_number"],
@@ -317,8 +307,6 @@ const THREAT_WARNING_ABORT_TYPES = new Set([
   "update_project",
   "upload_asset",
   "upload_artifact",
-  "create_issue_artifact",
-  "create_pull_request_artifact",
   "upload_code_coverage",
   "dispatch_workflow",
   "dispatch_repository",
@@ -354,16 +342,6 @@ function getThreatWarningPolicy(messageType, messageHandlers) {
   // to preserve backward compatibility for custom/extension handlers, but new built-in
   // safe output types should be explicitly classified in one of the policy sets above.
   return { policy: "none" };
-}
-
-/**
- * Whether threat detection lets agent text leave this run without a threat notice: it passed, or
- * it was not required. A failed, warned or missing conclusion never does.
- * @returns {boolean}
- */
-function detectionCleared() {
-  const conclusion = getEffectiveDetectionConclusion(process.env.GH_AW_DETECTION_CONCLUSION, process.env.GH_AW_DETECTION_REASON);
-  return conclusion === "success" || (conclusion === "" && String(process.env.GH_AW_RUN_DETECTION || "").trim() !== "true");
 }
 
 function buildCommentMemoryMessagesFromFiles(existingMessages, config) {
@@ -440,23 +418,6 @@ function loadConfig() {
 /** @type {Set<string>} Handler types that participate in the PR review buffer */
 const PR_REVIEW_HANDLER_TYPES = new Set(["create_pull_request_review_comment", "submit_pull_request_review"]);
 
-/** @param {Record<string, any>} config */
-function requiresFreshReviewSnapshot(config) {
-  return [...PR_REVIEW_HANDLER_TYPES].some(type => config[type]?.require_fresh_snapshot === true);
-}
-
-/** @param {Record<string, any>} config @param {Record<string, any>} message */
-function resolveReviewCompletionTarget(config, message) {
-  const descriptor = config[message.type] || {};
-  const targetConfig = descriptor.target || "triggering";
-  // Inline comments only accept pull_request_number for wildcard targets.
-  const item = message.type === "create_pull_request_review_comment" && targetConfig === "*" ? { pull_request_number: message.pull_request_number && String(message.pull_request_number) } : message;
-  const target = resolveTarget({ targetConfig, item, context, itemType: "PR review" });
-  const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(descriptor);
-  const repository = resolveAndValidateRepo(message, defaultTargetRepo, allowedRepos, "PR review");
-  return target.success && target.number && repository.success ? `${repository.repo.toLowerCase()}#${target.number}` : null;
-}
-
 /**
  * @type {WeakMap<Map<string, Function>, Map<string, string>>} Records why configured handlers failed to
  * load, keyed by the handler map returned from loadHandlers(). The reasons are surfaced when a message
@@ -475,7 +436,7 @@ const connectorBudgetsByHandlerMap = new WeakMap();
 const localDiagnosticHandlers = new WeakSet();
 const handlerConfigurations = new WeakMap();
 const authorizationBatchContexts = new WeakMap();
-const READ_ONLY_PREVIEW_VALIDATION_TYPES = new Set(["create_issue", "create_issue_artifact", "create_pull_request_artifact", "set_issue_status"]);
+const READ_ONLY_PREVIEW_VALIDATION_TYPES = new Set(["create_issue", "set_issue_status"]);
 
 function trustedDescriptor(config, type, /** @type {any} */ message = null) {
   const descriptor = config[type] || {};
@@ -865,8 +826,8 @@ async function initializeHandlers(config, prReviewBufferRegistry, resolvedAllowe
       if (type === "upload_asset" && !currentClaimHandle()) continue;
       if (currentClaimHandle() && ["prepared", "script"].includes(config.claim_adapters?.[type]?.mode)) continue;
       try {
-        const claimEffectKind = currentClaimHandle() ? CLAIM_EFFECT_KINDS[type] : undefined;
-        const handlerModule = claimEffectKind ? { main: handlerConfig => createClaimEffectHandler(claimEffectKind, handlerConfig) } : require(handlerPath);
+        const effectivePath = currentClaimHandle() && type === "create_code_scanning_alert" ? "./work_queue_code_scanning.cjs" : currentClaimHandle() && type === "upload_code_coverage" ? "./work_queue_code_coverage.cjs" : handlerPath;
+        const handlerModule = require(effectivePath);
         if (handlerModule && typeof handlerModule.main === "function") {
           // Call the factory function with config to get the message handler
           const handlerConfig = { ...(config[type] || {}) };
@@ -881,7 +842,6 @@ async function initializeHandlers(config, prReviewBufferRegistry, resolvedAllowe
           if (MENTION_HANDLER_TYPES.has(type) && handlerConfig.mentions == null) {
             handlerConfig.mentions = config.mentions ?? {};
           }
-          if (type === "create_issue_artifact") handlerConfig.max_bot_mentions = config.max_bot_mentions;
           // Inject shared PR review buffer registry into handlers that need it
           if (PR_REVIEW_HANDLER_TYPES.has(type)) {
             handlerConfig._prReviewBufferRegistry = prReviewBufferRegistry;
@@ -897,7 +857,7 @@ async function initializeHandlers(config, prReviewBufferRegistry, resolvedAllowe
           if (handlerConfig[GITHUB_TOKEN_CONFIG_KEY] && typeof globalState.getOctokit === "function") {
             handlerGithubClient = globalState.getOctokit(handlerConfig[GITHUB_TOKEN_CONFIG_KEY]);
           }
-          if (MENTION_HANDLER_TYPES.has(type) && type !== "create_issue_artifact" && handlerConfig.allowedMentionAliases == null) {
+          if (MENTION_HANDLER_TYPES.has(type) && handlerConfig.allowedMentionAliases == null) {
             if (Array.isArray(resolvedAllowedMentionAliases)) {
               handlerConfig.allowedMentionAliases = resolvedAllowedMentionAliases;
             } else {
@@ -1235,13 +1195,12 @@ function skipReviewResults(results, skipReason) {
 /**
  * Mark buffered review results for a specific PR as skipped.
  *
- * @param {Array<{type: string, success: boolean, skipped?: boolean, skipReason?: string, errorCode?: string, deferred_manifest?: boolean, repo?: string, pull_request_number?: number, result?: {repo?: string, pull_request_number?: number, deferred_manifest?: boolean}}>} results
+ * @param {Array<{type: string, success: boolean, skipped?: boolean, skipReason?: string, deferred_manifest?: boolean, repo?: string, pull_request_number?: number, result?: {repo?: string, pull_request_number?: number, deferred_manifest?: boolean}}>} results
  * @param {string} repo - Repository slug (owner/repo)
  * @param {number} prNumber - Pull request number
  * @param {string} skipReason - Human-readable reason for the skip
- * @param {string} [skipCode] - Machine-readable reason for the skip
  */
-function skipReviewResultsForPR(results, repo, prNumber, skipReason, skipCode) {
+function skipReviewResultsForPR(results, repo, prNumber, skipReason) {
   for (const r of results) {
     // processMessages wraps each handler result under r.result, so per-PR identifiers
     // are nested there. Fall back to top-level for backward compatibility with callers
@@ -1249,12 +1208,14 @@ function skipReviewResultsForPR(results, repo, prNumber, skipReason, skipCode) {
     if ((r.type === "submit_pull_request_review" || r.type === "create_pull_request_review_comment") && r.success === true && (r.result?.repo ?? r.repo) === repo && (r.result?.pull_request_number ?? r.pull_request_number) === prNumber) {
       r.skipped = true;
       r.skipReason = skipReason;
-      if (skipCode) r.errorCode = skipCode;
       r.deferred_manifest = false;
       if (r.result) r.result.deferred_manifest = false;
     }
   }
 }
+
+/** Types whose failures are surfaced as warnings rather than failing the safe_outputs job. */
+const REPORT_ONLY_FAILURE_TYPES = new Set(["assign_to_agent", "upload_artifact", "upload_code_coverage"]);
 
 /**
  * Determine whether a failed result should be reported without failing the safe_outputs job.
@@ -1267,7 +1228,7 @@ function skipReviewResultsForPR(results, repo, prNumber, skipReason, skipCode) {
  * @returns {boolean}
  */
 function isReportOnlyFailureResult(result) {
-  return isFailedProcessingResult(result) && isReportOnlyFailureType(result?.type);
+  return isFailedProcessingResult(result) && !!(result?.type && REPORT_ONLY_FAILURE_TYPES.has(result.type));
 }
 
 /**
@@ -1278,8 +1239,8 @@ function isReportOnlyFailureResult(result) {
  */
 function partitionFailureResults(results) {
   const failedResults = results.filter(isFailedProcessingResult);
-  const reportOnlyFailures = failedResults.filter(r => isReportOnlyFailureType(r?.type));
-  const fatalFailures = failedResults.filter(r => !isReportOnlyFailureType(r?.type));
+  const reportOnlyFailures = failedResults.filter(r => REPORT_ONLY_FAILURE_TYPES.has(r?.type ?? ""));
+  const fatalFailures = failedResults.filter(r => !REPORT_ONLY_FAILURE_TYPES.has(r?.type ?? ""));
   return { fatalFailures, reportOnlyFailures };
 }
 
@@ -1319,15 +1280,6 @@ function buildSkippedResult(type, messageIndex, result) {
     error: message,
     result,
   };
-}
-
-/** @param {string} type @param {Record<string, unknown>} result @param {boolean} trustedRepoSelector */
-function projectFailedHandlerEvidence(type, { execution_trace, errorCode }, trustedRepoSelector) {
-  const contractCode =
-    (CODE_PUSH_TYPES.has(type) && isSafeOutputContractError(errorCode)) ||
-    (type === "create_pull_request" && errorCode === "signed_commit_publication_indeterminate") ||
-    (trustedRepoSelector && errorCode === SAFE_OUTPUT_CONTRACT_TARGET_REPO);
-  return projectSafeOutputData({ execution_trace, errorCode: contractCode ? errorCode : undefined });
 }
 
 /** @param {string} type @param {any} result @param {number} messageIndex */
@@ -1409,33 +1361,23 @@ function sortMessagesByTemporaryIdDependencies(messages) {
  * @param {Array<Object>} messages - Array of safe output messages
  * @param {((item: {type: string, url?: string, number?: number, repo?: string, temporaryId?: string}) => void)|null} [onItemCreated] - Optional callback invoked after each successful create operation (for manifest logging)
  * @param {((results: Array<any>, protectedTargets: Set<string>, requiredComments: Map<string, any[]>) => Promise<void>)|null} [finalizeBufferedOutputs] - Finalize buffered effects before resolving waiting dependencies
- * @returns {Promise<{success: boolean, results: Array<any>, temporaryIdMap: Object, artifactUrlMap: Map<string, string>, outputsWithUnresolvedIds: Array<any>, missings: Object, codePushFailures: Array<{type: string, error: string, operation_outcome?: string}>, authorizeSyntheticUpdate: Function}>}
+ * @returns {Promise<{success: boolean, results: Array<any>, temporaryIdMap: Object, artifactUrlMap: Map<string, string>, outputsWithUnresolvedIds: Array<any>, missings: Object, codePushFailures: Array<{type: string, error: string}>, authorizeSyntheticUpdate: Function}>}
  */
 async function processMessages(messageHandlers, messages, onItemCreated = null, finalizeBufferedOutputs = null) {
   const trustedConfig = handlerConfigurations.get(messageHandlers) || {};
-  const proposalIdentities = messages.map(() => ({}));
-  const snapshotLifecycleSkip = type => (PR_REVIEW_HANDLER_TYPES.has(type) && requiresFreshReviewSnapshot(trustedConfig) ? { errorCode: "stale_review_snapshot" } : {});
   const originalMessages = JSON.parse(JSON.stringify(messages));
   const reviewLocalTemporaryIds = new Set(originalMessages.filter(message => message.type === "create_pull_request_review_comment" && isTemporaryId(message.temporary_id)).map(message => normalizeTemporaryId(message.temporary_id)));
   const authorizations = new Map();
   const permissions = new Map();
   const actionTypes = loadCustomSafeOutputActionHandlers();
   const scriptTypes = loadCustomSafeOutputScriptHandlers();
-  const trustedRepoSelector = (type, index) => authorizations.get(index)?.reason_code === "target_selector_invalid" || (type === "create_issue" && !scriptTypes.has(type) && !actionTypes.has(type));
   const authorizationConfigured = hasAuthorization(trustedConfig);
-  const preparedClaimAdapterStaged = process.env.GH_AW_CLAIM_ADAPTER_STAGED === "true";
   const protocol = require("./safe_output_authorization.cjs");
   const sourceBatch = authorizationBatchContexts.get(messages);
   const batchDigest = authorizationConfigured ? sourceBatch?.digest || protocol.canonicalDigest(originalMessages) : null;
   const stagedFor = (type, message = null) => isStagedMode(trustedConfig) || isStagedMode(trustedDescriptor(trustedConfig, type, message));
   // A staged routed continuation previews only; its handler never runs.
-  const previewOnly = (type, message) =>
-    preparedClaimAdapterStaged ||
-    !!effectiveAuthorization(trustedConfig, type, message) ||
-    scriptTypes.has(type) ||
-    actionTypes.has(type) ||
-    ["prepared", "script"].includes(trustedConfig.claim_adapters?.[type]?.mode) ||
-    (type === "request_continuation" && isRoutedContinuation(trustedConfig));
+  const previewOnly = (type, message) => !!effectiveAuthorization(trustedConfig, type, message) || scriptTypes.has(type) || actionTypes.has(type) || (type === "request_continuation" && isRoutedContinuation(trustedConfig));
 
   // Claim effects recorded during an invocation carry its safe-output type.
   function executeInvocation(type, index, message, resolvedTemporaryIds, temporaryIdMap, handler, phase = "primary") {
@@ -1444,7 +1386,6 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
   }
 
   async function executeScopedInvocation(type, index, message, resolvedTemporaryIds, temporaryIdMap, handler, phase) {
-    const invokeHandler = (input, resolved, map) => (type === "link_sub_issue" ? handler(input, resolved, map, proposalIdentities[index]) : handler(input, resolved, map));
     if (type === "dispatch_repository" && trustedConfig[type]?.tools && !Object.hasOwn(trustedConfig[type].tools, message.tool_name)) {
       return { success: false, error: "Repository dispatch tool is not configured" };
     }
@@ -1452,13 +1393,13 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
     const requirement = effectiveAuthorization(trustedConfig, type, message);
     if (stagedFor(type, message)) {
       if (authorizationConfigured || previewOnly(type, message)) authorizations.set(index, { state: "skipped_staged", reason_code: "skipped_staged" });
-      if (!previewOnly(type, message)) return invokeHandler(message, resolvedTemporaryIds, temporaryIdMap);
+      if (!previewOnly(type, message)) return handler(message, resolvedTemporaryIds, temporaryIdMap);
       if (typeof handler.validatePreview === "function") return handler.validatePreview(message, resolvedTemporaryIds, temporaryIdMap);
       return { success: true, staged: true, preview: true };
     }
     if (!requirement) {
       if (authorizationConfigured) authorizations.set(index, { state: descriptor.builtin === true && trustedConfig.authorization ? "exempt_builtin" : "not_configured" });
-      return invokeHandler(message, resolvedTemporaryIds, temporaryIdMap);
+      return handler(message, resolvedTemporaryIds, temporaryIdMap);
     }
     if (
       type === "create_issue" &&
@@ -1485,40 +1426,31 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
       } else preservedTargetFields.add(targetField.field);
     }
     const preparedAdapter = !!currentClaimHandle() && ["prepared", "script"].includes(trustedConfig.claim_adapters?.[type]?.mode);
-    const nativeIssueArtifact = type === "create_issue_artifact" && !scriptTypes.has(type) && !actionTypes.has(type) && !preparedAdapter;
-    const preparedInputs = normalizeInvocationInputs(
-      nativeIssueArtifact ? { ...message, artifact: undefined } : message,
-      preparedAdapter || type === "create_pull_request_artifact" ? new Map() : temporaryIdMap,
+    const preparedMessage = normalizeInvocationInputs(
+      message,
+      preparedAdapter ? new Map() : temporaryIdMap,
       getDefaultTargetRepo(descriptor),
       "",
       preservedTargetFields,
       numericTargetValues,
       type === "submit_pull_request_review" ? reviewLocalTemporaryIds : new Set()
     );
-    // Keep the artifact body that the detector inspected, without reference substitution.
-    const preparedMessage = nativeIssueArtifact ? { ...preparedInputs, artifact: message.artifact } : preparedInputs;
-    const issueArtifactTarget = nativeIssueArtifact ? require("./create_issue_artifact.cjs").resolveIssueArtifactTarget(preparedMessage, descriptor, resolvedTemporaryIds) : null;
-    if (issueArtifactTarget && !issueArtifactTarget.success) {
-      authorizations.set(index, { state: "not_requested", reason_code: "target_selector_invalid" });
-      return issueArtifactTarget;
-    }
     authorizations.set(index, { state: "error", reason_code: "invalid_preparation" });
     const invocationBatchDigest = sourceBatch?.digests?.[index] || batchDigest || protocol.canonicalDigest(originalMessages);
     const implementationPath = preparedAdapter
-      ? nodePath.join(__dirname, "work_queue_client.cjs")
+      ? nodePath.join(__dirname, "work_queue_claim_adapters.cjs")
       : phase !== "primary"
         ? __filename
         : scriptTypes.has(type)
           ? nodePath.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw", "actions", nodePath.basename(scriptTypes.get(type) || ""))
-          : nodePath.join(__dirname, currentClaimHandle() && Object.hasOwn(CLAIM_EFFECT_KINDS, type) ? "work_queue_client.cjs" : HANDLER_MAP[type] || "safe_output_action_handler.cjs");
-    const implementationPaths = [implementationPath];
-    if (phase === "primary" && !preparedAdapter && !scriptTypes.has(type) && !actionTypes.has(type) && ["add_labels", "remove_labels", "replace_label"].includes(type)) {
-      implementationPaths.push(nodePath.join(__dirname, "label_target_helpers.cjs"));
-    }
-    const implementationDigest = () => {
-      const digests = implementationPaths.map(path => require("node:crypto").createHash("sha256").update(fs.readFileSync(path)).digest("hex"));
-      return digests.length === 1 ? digests[0] : protocol.canonicalDigest(digests);
-    };
+          : nodePath.join(
+              __dirname,
+              currentClaimHandle() && type === "create_code_scanning_alert"
+                ? "work_queue_code_scanning.cjs"
+                : currentClaimHandle() && type === "upload_code_coverage"
+                  ? "work_queue_code_coverage.cjs"
+                  : HANDLER_MAP[type] || "safe_output_action_handler.cjs"
+            );
     const caller = protocol.buildAuthorizationCaller();
     const targetKind = TARGET_SELECTOR_KINDS[type];
     const isNativeDiscussion = ["update_discussion", "close_discussion"].includes(type) && !scriptTypes.has(type) && !actionTypes.has(type) && !preparedAdapter;
@@ -1527,20 +1459,17 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
       repository: getDefaultTargetRepo(descriptor),
       ...(targetKind ? { target_selector: descriptor.target || "triggering" } : {}),
       ...(discussionTarget ? { discussion_target: discussionTarget } : {}),
-      ...(issueArtifactTarget ? { issue_artifact_target: issueArtifactTarget } : {}),
       ...(MENTION_HANDLER_TYPES.has(type) ? { mentions: descriptor.mentions ?? trustedConfig.mentions ?? {} } : {}),
     });
     const refs = [`source-repository-id:${caller.repository_id}`];
     if (isExactRepoSlug(parseRepoSlug(defaults.repository))) refs.push(`${descriptor["target-repo"] ? "configured" : "default"}-repository:${defaults.repository}`);
     const nativeSelector = REPOSITORY_SELECTOR_TYPES.has(type) && !scriptTypes.has(type) && !actionTypes.has(type) && !preparedAdapter;
-    if (issueArtifactTarget) {
-      refs.push(`validated-repository-selector:${issueArtifactTarget.repo}`, `validated-issue-selector:${issueArtifactTarget.repo}#${issueArtifactTarget.number}`);
-    } else if (nativeSelector) {
+    if (nativeSelector) {
       const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(descriptor);
       const repository = resolveAndValidateRepo(preparedMessage, defaultTargetRepo, allowedRepos, type);
       if (!repository.success) {
         authorizations.set(index, { state: "not_requested", reason_code: "target_selector_invalid" });
-        return repository;
+        return { success: false, error: repository.error };
       }
       if (repository.success && isExactRepoSlug(repository.repoParts)) {
         refs.push(`validated-repository-selector:${repository.repo}`);
@@ -1578,7 +1507,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
         type,
         name: phase === "primary" ? descriptor._authorizationName || type : `${descriptor._authorizationName || type}:${phase}`,
         executor: descriptor.authorization_executor || (scriptTypes.has(type) ? "script" : "manager"),
-        implementation_digest: implementationDigest(),
+        implementation_digest: require("node:crypto").createHash("sha256").update(fs.readFileSync(implementationPath)).digest("hex"),
       },
       normalizedInputs: boundInputs,
       batchDigest: invocationBatchDigest,
@@ -1595,7 +1524,6 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
       requirement,
       config: descriptor,
       discussionTarget: boundInputs.defaults.discussion_target,
-      issueArtifactTarget: boundInputs.defaults.issue_artifact_target,
       batchDigest: invocationBatchDigest,
       recordIndex: sourceBatch?.indices[index] ?? index,
       authorization: undefined,
@@ -1620,10 +1548,10 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
       // Recheck the live Claim after the remote authority wait. Both gates apply.
       await assertClaimAuthorized(preparedMessage);
       if (!deferredGate) protocol.assertAuthorizationFresh({ authorization });
-      if (implementationDigest() !== invocation.output.implementation_digest) {
+      if (require("node:crypto").createHash("sha256").update(fs.readFileSync(implementationPath)).digest("hex") !== invocation.output.implementation_digest) {
         throw new Error("Safe-output implementation changed after preparation");
       }
-      const result = await withSafeOutputInvocation(invocationState, () => invokeHandler(structuredClone(boundInputs.message), boundInputs.resolvedTemporaryIds, new BoundTemporaryIdMap(boundInputs.resolvedTemporaryIds, temporaryIdMap)));
+      const result = await withSafeOutputInvocation(invocationState, () => handler(structuredClone(boundInputs.message), boundInputs.resolvedTemporaryIds, new BoundTemporaryIdMap(boundInputs.resolvedTemporaryIds, temporaryIdMap)));
       const actualAuthorization = invocationState.authorization;
       authorizations.set(index, actualAuthorization);
       if (actualAuthorization?.state === "allowed" && result?.deferred) {
@@ -1722,7 +1650,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
 
   // Initialize shared temporary ID map
   // This will be populated by handlers as they create entities with temporary IDs
-  /** @type {Map<string, {repo: string, number: number, producerType?: string, url?: string}>} */
+  /** @type {Map<string, {repo: string, number: number}>} */
   const temporaryIdMap = new Map();
 
   // Track artifact URL mappings: normalised tmpId → artifact download URL.
@@ -1742,7 +1670,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
   const deferredMessages = [];
 
   // Track code-push failures for later comment annotations and conclusion reporting.
-  /** @type {Array<{type: string, error: string, operation_outcome?: string}>} */
+  /** @type {Array<{type: string, error: string}>} */
   const codePushFailures = [];
 
   /** @type {{type: string, error: string, skipped: boolean}|null} */
@@ -1799,16 +1727,14 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
       return;
     }
 
-    const artifactDetectionMissing = ["create_issue_artifact", "create_pull_request_artifact"].includes(messageType) && detectionConclusion !== "success" && detectionConclusion !== "warning";
-    if (detectionConclusion === "failure" || detectionConclusionMissing || artifactDetectionMissing) {
+    if (detectionConclusion === "failure" || detectionConclusionMissing) {
       // Defence in depth: a failure conclusion that is not a warn-mode tooling failure
       // (those are normalized to "warning" above), or a missing conclusion when detection
       // was required, never reaches safe_outputs in a valid run. Never apply outputs
       // unrestricted when it does.
-      const missing = detectionConclusion !== "failure";
-      const errorCode = missing ? "threat_detection_conclusion_missing" : "threat_detection_failure_blocked";
-      const error = missing
-        ? `Threat detection was required but reported ${detectionConclusionMissing ? "no conclusion" : "no successful conclusion"}; "${messageType}" was not applied.`
+      const errorCode = detectionConclusionMissing ? "threat_detection_conclusion_missing" : "threat_detection_failure_blocked";
+      const error = detectionConclusionMissing
+        ? `Threat detection was required but reported no conclusion; "${messageType}" was not applied.`
         : `Threat detection concluded failure. ${getDetectionReasonText(process.env.GH_AW_DETECTION_REASON)} "${messageType}" was not applied.`;
       core.warning(`🚫 ${error}`);
       results.push({
@@ -2029,17 +1955,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
                       { type: "text", value: "The ", agentTainted: false },
                       { type: "code", value: failure.type, agentTainted: false },
                       { type: "text", value: "skipped" in failure ? " operation was skipped: " : " operation failed: ", agentTainted: false },
-                      { type: "text", value: `${failure.error}.`, agentTainted: true },
-                      {
-                        type: "text",
-                        value:
-                          failure.operation_outcome === "indeterminate"
-                            ? " Publication of the code changes is unconfirmed; inspect the remote branch before retrying."
-                            : failure.type === "create_pull_request"
-                              ? " Check for an existing pull request before retrying."
-                              : " The code changes were not applied.",
-                        agentTainted: false,
-                      },
+                      { type: "text", value: `${failure.error}. The code changes were not applied.`, agentTainted: true },
                     ],
                   },
                 ],
@@ -2069,7 +1985,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
       const stalePRReason = localDiagnosticHandlers.has(messageHandler) ? null : await getStalePullRequestReason(global.github, global.context);
       if (stalePRReason) {
         core.info(stalePRReason);
-        results.push(buildSkippedResult(messageType, i, { skipped: true, reason: stalePRReason, ...snapshotLifecycleSkip(messageType) }));
+        results.push(buildSkippedResult(messageType, i, { skipped: true, reason: stalePRReason }));
         return;
       }
       const result = recordMergeDecision(messageType, await executeInvocation(messageType, i, effectiveMessage, resolvedTemporaryIds, temporaryIdMap, messageHandler), i);
@@ -2091,24 +2007,17 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
       if (result && result.success === false && !result.deferred) {
         const errorMsg = result.error || "Handler returned success: false";
         core.error(`✗ Message ${i + 1} (${messageType}) failed: ${errorMsg}`);
-        const failedResult =
-          messageType === "merge_pull_request"
-            ? projectMergeFailure(result)
-            : {
-                ...(result.operation_outcome === "indeterminate" ? { operation_outcome: "indeterminate" } : {}),
-                ...(messageType === "create_pull_request_artifact" ? { artifact: projectPullRequestArtifact(result.artifact) } : {}),
-              };
         results.push({
           type: messageType,
           messageIndex: i,
           success: false,
           error: errorMsg,
-          ...projectFailedHandlerEvidence(messageType, result, trustedRepoSelector(messageType, i)),
-          ...(Object.keys(failedResult).length ? { result: failedResult } : {}),
+          ...projectSafeOutputData({ execution_trace: result.execution_trace }),
+          ...(messageType === "merge_pull_request" ? { result: projectMergeFailure(result) } : result.operation_outcome === "indeterminate" ? { result: { operation_outcome: "indeterminate" } } : {}),
         });
         // Track code-push failures for later comment annotations and conclusion reporting.
         if (CODE_PUSH_TYPES.has(messageType)) {
-          codePushFailures.push({ type: messageType, error: errorMsg, ...(result.operation_outcome === "indeterminate" ? { operation_outcome: result.operation_outcome } : {}) });
+          codePushFailures.push({ type: messageType, error: errorMsg });
           core.warning(`⚠️ Code push operation '${messageType}' failed — continuing with remaining safe outputs (add_comment messages will include a failure note)`);
         }
         return;
@@ -2139,7 +2048,6 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
         temporaryIdMap.set(normalizedTempId, {
           repo: result.repo,
           number: result.number,
-          producerType: messageType,
           ...(messageType === "create_issue" && result.url ? { url: result.url } : {}),
         });
         core.info(`Registered temporary ID: ${result.temporaryId} -> ${result.repo}#${result.number}`);
@@ -2307,7 +2215,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
           await assertClaimAuthorized(deferred.message);
           const stalePRReason = localDiagnosticHandlers.has(deferred.handler) ? null : await getStalePullRequestReason(global.github, global.context);
           const result = stalePRReason
-            ? { skipped: true, reason: stalePRReason, ...snapshotLifecycleSkip(deferred.type) }
+            ? { skipped: true, reason: stalePRReason }
             : recordMergeDecision(deferred.type, await executeInvocation(deferred.type, deferred.messageIndex, deferred.message, resolvedTemporaryIds, temporaryIdMap, deferred.handler), deferred.messageIndex);
 
           if (result && result.skipped === true && !result.deferred) {
@@ -2333,7 +2241,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
                 success: false,
                 deferred: false,
                 error: errorMsg,
-                ...projectFailedHandlerEvidence(deferred.type, result, trustedRepoSelector(deferred.type, deferred.messageIndex)),
+                ...projectSafeOutputData({ execution_trace: result.execution_trace }),
                 result: deferred.type === "merge_pull_request" ? projectMergeFailure(result) : { ...result, success: false, deferred: false, error: errorMsg },
               };
             }
@@ -2360,7 +2268,6 @@ async function processMessages(messageHandlers, messages, onItemCreated = null, 
               temporaryIdMap.set(normalizedTempId, {
                 repo: result.repo,
                 number: result.number,
-                producerType: deferred.type,
                 ...(deferred.type === "create_issue" && result.url ? { url: result.url } : {}),
               });
               core.info(`Registered temporary ID: ${result.temporaryId} -> ${result.repo}#${result.number}`);
@@ -2744,7 +2651,7 @@ function sanitizeSyntheticUpdateBody(body, allowedAliases, maxMentions, ctx) {
  * @param {any} github - GitHub API client
  * @param {any} context - GitHub Actions context
  * @param {Array<{type: string, message: any, result: any, originalTempIdMapSize: number}>} trackedOutputs - Outputs that need updating
- * @param {Map<string, {repo: string, number: number, producerType?: string, url?: string}>} temporaryIdMap - Current temporary ID map
+ * @param {Map<string, {repo: string, number: number}>} temporaryIdMap - Current temporary ID map
  * @param {Map<string, string>} [artifactUrlMap] - Optional artifact URL map for resolving artifact references
  * @param {any} [mentionsConfig] - Safe-output mention policy
  * @param {number} [maxMentions] - Maximum allowed mentions
@@ -2860,7 +2767,7 @@ async function processSyntheticUpdates(github, context, trackedOutputs, temporar
  * machine-readable diagnostics even after the job logs expire. Writing the
  * report must never mask the original failure, so errors are swallowed.
  *
- * @param {{errorCode?: string, message?: string, failures?: Array<{type?: string, messageIndex?: number, errorCode?: string, error?: string}>}} report
+ * @param {{errorCode?: string, message?: string, failures?: Array<{type?: string, errorCode?: string, error?: string}>}} report
  */
 function recordSafeOutputFailure(report) {
   try {
@@ -2873,7 +2780,7 @@ function recordSafeOutputFailure(report) {
 /**
  * Whether a fatal failure is a rate-limit failure that exhausted its retries.
  * Rate-limited requests are rejected before any side effect is applied, so replaying them is safe.
- * Structured manager and contract rejections carry an errorCode and are never replayable.
+ * Manager-classified failures (dependency, budget, threat, claim) carry an errorCode and are never replayable.
  * @param {any} result
  * @returns {boolean}
  */
@@ -2981,19 +2888,12 @@ async function main(options = {}) {
   const indices = [];
   authorizationBatchContexts.set(scopedMessages, { digest: require("./safe_output_authorization.cjs").canonicalDigest(JSON.parse(JSON.stringify(messages))), indices });
   const rejected = [];
-  const normalized = normalizeRuntimeMessages(
-    messages.filter(message => !message._claimScopeError),
-    { assignment: scope.assignment }
-  );
-  let next = 0;
   for (const [sourceIndex, message] of messages.entries()) {
-    /** @type {{ok: true, message: any} | {ok: false, error: Error & {code?: string}}} */
-    const item = message._claimScopeError ? { ok: false, error: new Error(message._claimScopeError) } : normalized[next++];
-    if (item.ok === true) {
-      scopedMessages.push(item.message);
+    try {
+      if (message._claimScopeError) throw new Error(message._claimScopeError);
+      scopedMessages.push(normalizeClaimScope(message, scope.assignment));
       indices.push(sourceIndex);
-    } else {
-      const error = item.error;
+    } catch (error) {
       rejected.push({ success: false, type: message.type, claim_handle: message.claim_handle, error: getErrorMessage(error), errorCode: message._claimScopeErrorCode || error.code || "claim_scope_invalid" });
     }
   }
@@ -3005,26 +2905,19 @@ async function main(options = {}) {
   const effects = [];
   let settlement;
   try {
-    const authorize = options.authorize;
+    const unscopedGithub = github;
+    const authorize = options.authorize || (request => require("./finish_work_queue_claim.cjs").authorizeWorkerClaim({ ...request, github: unscopedGithub, queueClient }));
     const undeclared = undeclaredOutputTypes(member.work, scopedMessages, noWriteTypes);
     if (undeclared.length > 0 && !isStagedMode()) {
       core.warning(`Claim ${handle}: refusing ${scopedMessages.length} scoped output(s); undeclared type(s): ${undeclared.join(", ")}`);
       settlement = { success: false, error: `Undeclared output type(s) in Work effect_contract: ${undeclared.join(", ")}` };
     } else {
-      settlement = await withClaimExecution({ ...scope, claim_handle: handle, authorize, github: queueClient, effects }, () =>
-        withClaimEffectClients({ claim_handle: handle, authorizeGithub: queueClient }, async () => {
+      settlement = await withClaimExecution({ ...scope, claim_handle: handle, authorize, effects }, () =>
+        withClaimEffectClients({ claim_handle: handle, authorize, authorizeGithub: unscopedGithub, context }, async () => {
           try {
             await assertClaimAuthorized({ type: "work_queue_effect_pass", claim_handle: handle }, { requireCompletion: !isStagedMode() });
           } catch (error) {
             if (error.suppressed) {
-              // The note becomes ledger text and task-card content, so it leaves only a run that threat detection cleared.
-              if (error.state === "failed" && detectionCleared()) {
-                try {
-                  stageFailureNote(handle, scopedMessages);
-                } catch (noteError) {
-                  core.warning(`Claim ${handle}: failure note was not recorded: ${getErrorMessage(noteError)}`);
-                }
-              }
               core.info(`Claim ${handle}: ${scopedMessages.length} scoped output(s) suppressed (${error.state})`);
               return { success: true, suppressed: true, state: error.state };
             }
@@ -3034,8 +2927,7 @@ async function main(options = {}) {
             core.info(`Read-only preview for Claim ${handle}: ${scopedMessages.length} scoped output(s); no handlers or queue writes`);
             return { success: true, messages: scopedMessages };
           }
-          const collectorRejections = output.success ? { rejectedReviewOutputs: output.rejectedReviewOutputs, unclassifiedOutputRejected: output.unclassifiedOutputRejected } : {};
-          return (await runOutputBatch({ messages: scopedMessages, ...collectorRejections }, activationCommentLinks)) ?? { success: false };
+          return (await runOutputBatch({ messages: scopedMessages }, activationCommentLinks)) ?? { success: false };
         })
       );
     }
@@ -3067,7 +2959,7 @@ async function main(options = {}) {
 
 /**
  * Process one batch of safe-output messages: the loaded agent output, or a Claim's scoped messages.
- * @param {{messages?: object[], rejectedReviewOutputs?: Array<Record<string, any>>, unclassifiedOutputRejected?: boolean}} options `messages` replaces the loaded agent output
+ * @param {{messages?: object[]}} options `messages` replaces the loaded agent output
  * @param {string[]} activationCommentLinks
  */
 async function runOutputBatch(options, activationCommentLinks) {
@@ -3076,7 +2968,7 @@ async function runOutputBatch(options, activationCommentLinks) {
   const isStaged = isStagedMode();
   /** @type {string | null} */
   let failedOutputsMessage = null;
-  /** @type {Array<{type?: string, messageIndex?: number, errorCode?: string, error?: string}>} */
+  /** @type {Array<{type?: string, errorCode?: string, error?: string}>} */
   let failureDetails = [];
   let statusOutputsSet = false;
   /** @type {any[]} */
@@ -3091,7 +2983,7 @@ async function runOutputBatch(options, activationCommentLinks) {
 
     // Load agent output
     /** @type {any} */
-    const agentOutput = options.messages ? { success: true, items: options.messages, rejectedReviewOutputs: options.rejectedReviewOutputs, unclassifiedOutputRejected: options.unclassifiedOutputRejected } : loadAgentOutput();
+    const agentOutput = options.messages ? { success: true, items: options.messages } : loadAgentOutput();
     const agentOutputItems = agentOutput.success ? agentOutput.items : [];
     if (!agentOutput.success) {
       core.info("No agent output available from tool calls");
@@ -3122,34 +3014,7 @@ async function runOutputBatch(options, activationCommentLinks) {
     }
 
     // Create the PR review buffer registry (one per-PR buffer created on demand)
-    const requireFreshSnapshot = requiresFreshReviewSnapshot(config);
-    const incompleteReviewBatch = requireFreshSnapshot && (process.env.GH_AW_REVIEW_AGENT_RESULT !== "success" || allMessages.some(message => ["report_incomplete", "request_continuation"].includes(message.type)));
-    const prReviewBufferRegistry = createPrReviewBufferRegistry(requireFreshSnapshot);
-    /** @type {Map<string, Set<number>>} */
-    const requestedReviews = new Map();
-    const rejectedReviewTargets = new Set();
-    let unclassifiedReview = agentOutput.unclassifiedOutputRejected === true;
-    if (requireFreshSnapshot) {
-      for (const type of PR_REVIEW_HANDLER_TYPES) {
-        const commitId = config[type]?.commit_id;
-        if (typeof commitId === "string") prReviewBufferRegistry.setDefaultPinnedCommitId(commitId.trim());
-      }
-      for (const [index, message] of allMessages.entries()) {
-        if (!PR_REVIEW_HANDLER_TYPES.has(normalizeSafeOutputName(message.type))) continue;
-        const key = resolveReviewCompletionTarget(config, message);
-        if (!key) {
-          unclassifiedReview = true;
-          continue;
-        }
-        if (!requestedReviews.has(key)) requestedReviews.set(key, new Set());
-        requestedReviews.get(key)?.add(index);
-      }
-      for (const message of agentOutput.rejectedReviewOutputs ?? []) {
-        const key = PR_REVIEW_HANDLER_TYPES.has(message?.type) ? resolveReviewCompletionTarget(config, message) : null;
-        if (key) rejectedReviewTargets.add(key);
-        else unclassifiedReview = true;
-      }
-    }
+    const prReviewBufferRegistry = createPrReviewBufferRegistry();
 
     // Apply footer config with priority:
     // 1. submit_pull_request_review.footer (highest priority — footer controls review body)
@@ -3200,7 +3065,6 @@ async function runOutputBatch(options, activationCommentLinks) {
 
     // Finalize buffered PR reviews before releasing their dependent outputs.
     const finalizedReviewResults = new Set();
-    const completedReviewIndices = new Set();
     /** @param {Array<any>} results @param {Set<string>} protectedTargets @param {Map<string, any[]>} requiredComments */
     async function finalizeBufferedReviews(results, protectedTargets, requiredComments) {
       const registryEntries = prReviewBufferRegistry.drainEntries(protectedTargets);
@@ -3208,9 +3072,6 @@ async function runOutputBatch(options, activationCommentLinks) {
         const reviewResults = results.filter(record => record.result?.deferred_manifest && !finalizedReviewResults.has(record) && record.result.repo === reviewRepo && record.result.pull_request_number === reviewPrNum);
         for (const record of reviewResults) finalizedReviewResults.add(record);
         if (reviewBuffer.hasBufferedComments() || reviewBuffer.hasReviewMetadata()) {
-          const targetKey = `${reviewRepo.toLowerCase()}#${reviewPrNum}`;
-          const requested = requestedReviews.get(targetKey);
-          const publishing = new Set(reviewResults.filter(record => record.success && !record.skipped).map(record => record.messageIndex));
           core.info(`\n=== Finalizing PR Review for ${reviewRepo}#${reviewPrNum} ===`);
           const bufferedCount = reviewBuffer.getBufferedCount();
           if (bufferedCount > 0) {
@@ -3225,20 +3086,12 @@ async function runOutputBatch(options, activationCommentLinks) {
             const stalePRReason = await getStalePullRequestReason(github, context);
             if (stalePRReason) {
               core.info(stalePRReason);
-              skipReviewResultsForPR(reviewResults, reviewRepo, reviewPrNum, stalePRReason, requireFreshSnapshot ? "stale_review_snapshot" : undefined);
+              skipReviewResultsForPR(reviewResults, reviewRepo, reviewPrNum, stalePRReason);
               continue;
             }
-            const reviewResult = await reviewBuffer.submitReview(requiredComments.get(`${reviewRepo}#${reviewPrNum}`), {
-              agentIncomplete: incompleteReviewBatch,
-              outputIncomplete: requireFreshSnapshot && (unclassifiedReview || rejectedReviewTargets.has(targetKey) || !requested || [...requested].some(index => !completedReviewIndices.has(index) && !publishing.has(index))),
-            });
+            const reviewResult = await reviewBuffer.submitReview(requiredComments.get(`${reviewRepo}#${reviewPrNum}`));
             if (reviewResult.success && !reviewResult.skipped) {
               finalizeBufferedReviewExecutions(reviewResults, reviewRepo, reviewPrNum, reviewResult);
-              if (requireFreshSnapshot && reviewResult.review_output_complete) {
-                for (const record of reviewResults) {
-                  if (requested?.has(record.messageIndex) && record.success && !record.skipped && !record.result.deferred_manifest) completedReviewIndices.add(record.messageIndex);
-                }
-              }
               logCreatedItemFromResult(logCreatedItem, "submit_pull_request_review", reviewResult);
               logCreatedItemFromResult(
                 logCreatedItem,
@@ -3252,7 +3105,7 @@ async function runOutputBatch(options, activationCommentLinks) {
               if (reviewResult.pr_locked) {
                 core.setOutput("pr_locked", "true");
               }
-              skipReviewResultsForPR(reviewResults, reviewRepo, reviewPrNum, skipReason, reviewResult.skipCode);
+              skipReviewResultsForPR(reviewResults, reviewRepo, reviewPrNum, skipReason);
             } else if (!reviewResult.success) {
               reviewFailureError = reviewResult.error || `PR review finalization failed for ${reviewRepo}#${reviewPrNum}`;
               core.error(`✗ Failed to submit PR review for ${reviewRepo}#${reviewPrNum}: ${reviewFailureError}`);
@@ -3363,7 +3216,6 @@ async function runOutputBatch(options, activationCommentLinks) {
       failedOutputsMessage = `${failureCount} safe output(s) failed:\n${failedItems}`;
       failureDetails = fatalFailures.map(r => ({
         type: r.type,
-        messageIndex: r.messageIndex,
         ...(r.errorCode ? { errorCode: r.errorCode } : {}),
         error: r.error || "Unknown error",
       }));

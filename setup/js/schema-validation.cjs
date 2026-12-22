@@ -225,19 +225,18 @@ function validateSchemaNode(value, schema, path, options = {}) {
   if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
     /** @type {Array<{path: string, message: string, expected?: string, received?: string}>} */
     const errors = [];
-    let matched = false;
     for (const subSchema of schema.anyOf) {
       const error = validateSchemaNode(value, subSchema, path, { ...options, skipRequiredAtRoot: false });
       if (!error) {
-        matched = true;
-        break;
+        return null;
       }
       errors.push(error);
     }
-    if (!matched) {
+    if (errors.length > 0) {
       errors.sort((a, b) => (b.path || "").length - (a.path || "").length);
-      return errors[0] || { path, message: "must match at least one schema option" };
+      return errors[0];
     }
+    return { path, message: "must match at least one schema option" };
   }
 
   if (schema.type) {

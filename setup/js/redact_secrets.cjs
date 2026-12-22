@@ -19,34 +19,6 @@ const { redactPiSessionHTML } = require("./pi_session_redaction.cjs");
 const { getOTLPSecretValues } = require("./otlp_header_helpers.cjs");
 const { isSensitiveConfigKey, redactSensitiveConfig } = require("./safe_outputs_config_redact.cjs");
 const { OBJECT_PACK_PREVIEW_HEADER } = require("./object_pack_constants.cjs");
-const { AGENT_RUNTIME_INVOCATION_ID_PATTERN, PROTECTED_AGENT_RUNTIME_OUTCOME_PATHS, isProtectedFirewallPath, normalizeAgentRuntimeOutcome } = require("./routing_firewall_paths.cjs");
-
-/**
- * Returns true when `filePath` is a protected AWF `host-outcome.json` file
- * under `/tmp/gh-aw` or `${RUNNER_TEMP}/gh-aw` whose content validates as the
- * strict 6-field scalar schema (zero free-form text or secrets). AWF publishes
- * this file `0444` inside a root-owned `0755` directory, so custom-masking
- * write-preparation must not fail redaction when nothing was redacted.
- * @param {string} filePath
- * @param {string} content
- * @returns {boolean}
- */
-function isValidatedReadOnlyHostOutcome(filePath, content) {
-  const normalized = filePath.replace(/\\/g, "/");
-  const roots = ["/tmp/gh-aw", ...(process.env.RUNNER_TEMP ? [path.join(process.env.RUNNER_TEMP, "gh-aw").replace(/\\/g, "/")] : [])];
-  const matchesProtected = roots.some(root => {
-    const prefix = root.endsWith("/") ? root : `${root}/`;
-    return normalized.startsWith(prefix) && isProtectedFirewallPath(normalized.slice(prefix.length), PROTECTED_AGENT_RUNTIME_OUTCOME_PATHS);
-  });
-  if (!matchesProtected) return false;
-  try {
-    const record = JSON.parse(content);
-    const outcome = normalizeAgentRuntimeOutcome(record);
-    return outcome !== undefined && Object.keys(record).length === Object.keys(outcome).length;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Heuristic screening, not a guarantee that arbitrary text is secret-free.
@@ -814,8 +786,7 @@ function processFile(filePath, secretValues, maskedValues = [], prepareForCustom
         return redactionCount;
       }
     }
-    const installedPiTemplate = /(?:^|\/)node_modules\/@earendil-works\/pi-coding-agent\/dist\/core\/export-html\/template\.html$/.test(filePath.split(path.sep).join("/"));
-    const encodedResult = path.extname(filePath).toLowerCase() === ".html" ? redactPiSessionHTML(content, text => redactArtifactContent(text, secretValues, maskedValues), installedPiTemplate) : { content, redactionCount: 0 };
+    const encodedResult = path.extname(filePath).toLowerCase() === ".html" ? redactPiSessionHTML(content, text => redactArtifactContent(text, secretValues, maskedValues)) : { content, redactionCount: 0 };
     const genericResult = redactArtifactContent(encodedResult.content, secretValues, maskedValues);
     const redacted = genericResult.content;
     const totalRedactions = encodedResult.redactionCount + genericResult.redactionCount;
@@ -847,7 +818,7 @@ function processFile(filePath, secretValues, maskedValues = [], prepareForCustom
       }
     }
 
-    if (totalRedactions > 0 || (prepareForCustomMasking && !isValidatedReadOnlyHostOutcome(filePath, content))) {
+    if (totalRedactions > 0 || prepareForCustomMasking) {
       stage = "write";
       writeProcessedFile(filePath, redacted, totalRedactions > 0);
     }
@@ -923,7 +894,6 @@ async function main({ prepareForCustomMasking = false, additionalDirectories = [
     const optFiles = findFiles(`${process.env.RUNNER_TEMP}/gh-aw`, targetExtensions);
     const additionalFiles = new Set(additionalDirectories.flatMap(dir => findFiles(dir, null)));
     const files = [...new Set([...tmpFiles, ...optFiles, ...additionalFiles])];
-    const structuralSnapshot = path.join(process.env.RUNNER_TEMP || "", "gh-aw/structural-diff-input/snapshots.json");
     // Collect before built-in/custom redaction or bootstrap removes mask commands.
     // Only sanitized sources cross the job boundary, never the raw mask values.
     const masks = new Set(getOTLPSecretValues());
@@ -1005,18 +975,10 @@ async function main({ prepareForCustomMasking = false, additionalDirectories = [
       core.warning(`AWF resolved configuration collection failed: ${getErrorMessage(error)}`);
       core.warning("Continuing with standard artifact redaction despite AWF resolved configuration collection failure");
     }
-    const runtimeInvocationId = process.env.AWF_AGENT_RUNTIME_INVOCATION_ID;
-    if (runtimeInvocationId && AGENT_RUNTIME_INVOCATION_ID_PATTERN.test(runtimeInvocationId)) {
-      core.setOutput("awf_agent_runtime_invocation_id", runtimeInvocationId);
-    }
     // Process each file
     for (const file of files) {
       if (processedCheckpointFiles.has(file) || (rejectedCheckpointBundle && file.startsWith(rejectedCheckpointBundle + path.sep))) continue;
-      const redactionCount = processFile(file, secretValues, maskedValues, prepareForCustomMasking, additionalFiles.has(file));
-      if (file === structuralSnapshot && redactionCount > 0) {
-        fs.unlinkSync(file);
-        core.warning("Removed structural diff snapshots after secret redaction modified source");
-      }
+      processFile(file, secretValues, maskedValues, prepareForCustomMasking, additionalFiles.has(file));
     }
   } catch (error) {
     core.setFailed(`${ERR_VALIDATION}: Secret redaction failed: ${getErrorMessage(error)}`);

@@ -236,7 +236,7 @@ async function updateReusableStatusComment(reusableComment, invocationContext, r
  * Use add_reaction.cjs in the pre-activation job to add reactions first for immediate feedback.
  * @param {Omit<typeof context, "issue" | "repo"> & {repo?: typeof context.repo, workflowEmoji?: string, nonFatalStatusCommentErrors?: boolean}} [rawContext]
  */
-async function createOrReuseStatusComment(rawContext = context, failureOnly = false) {
+async function createOrReuseStatusComment(rawContext = context) {
   const messagesConfig = getMessages();
   if (!parseBoolTemplatable(messagesConfig?.activationComments, true)) {
     core.info("activation-comments is disabled: skipping activation comment creation");
@@ -244,10 +244,7 @@ async function createOrReuseStatusComment(rawContext = context, failureOnly = fa
   }
 
   const invocationContext = resolveInvocationContext(rawContext);
-  if (failureOnly && !isFailureStatusTarget(rawContext, invocationContext)) {
-    return null;
-  }
-  const reusableComment = failureOnly ? null : readReusableStatusComment(rawContext);
+  const reusableComment = readReusableStatusComment(rawContext);
   if (reusableComment) {
     core.info(`Reusing existing status comment ID: ${reusableComment.id}`);
     if (!reusableComment.repo) {
@@ -335,63 +332,17 @@ async function createOrReuseStatusComment(rawContext = context, failureOnly = fa
   }
 
   core.info(`Creating comment on: ${typeof commentEndpoint === "object" ? commentEndpoint.route : commentEndpoint}`);
-  const failureBody = failureOnly ? `Command workflow failed. [View workflow run](${runUrl}).` : undefined;
-  return addCommentWithWorkflowLink(commentEndpoint, runUrl, eventName, { ...invocationContext, workflowEmoji: rawContext?.workflowEmoji }, failureBody);
+  return addCommentWithWorkflowLink(commentEndpoint, runUrl, eventName, { ...invocationContext, workflowEmoji: rawContext?.workflowEmoji });
 }
 
-/**
- * The command router dispatches within its own repository. Do not trust dispatch
- * metadata to direct this privileged comment to another repository.
- *
- * @param {any} rawContext
- * @param {ReturnType<typeof resolveInvocationContext>} invocation
- */
-function isFailureStatusTarget(rawContext, invocation) {
-  const { workflowRepo, eventRepo, eventName, source } = invocation;
-  const repoSlug = (/** @type {RepoRef} */ repo) => `${repo.owner}/${repo.repo}`.toLowerCase();
-  if (repoSlug(eventRepo) !== repoSlug(workflowRepo)) {
-    core.warning("Skipping command failure status comment for an event from another repository");
-    return false;
-  }
-  if (source === "native") {
-    return true;
-  }
-  if (source === "workflow_dispatch" && rawContext.eventName === "workflow_dispatch") {
-    const awContext = extractAwContextFromPayload(rawContext.payload);
-    if (awContext?.event_type !== eventName || !awContext?.item_type) {
-      return false;
-    }
-    if (typeof awContext.command_name === "string" && awContext.command_name !== "" && awContext.command_name.trim() === process.env.GH_AW_FAILURE_STATUS_MATCHED_COMMAND) {
-      return true;
-    }
-    try {
-      const labels = JSON.parse(process.env.GH_AW_FAILURE_STATUS_LABELS || "[]");
-      const labelEvents = JSON.parse(process.env.GH_AW_FAILURE_STATUS_LABEL_EVENTS || "[]");
-      return labelEvents.includes(eventName) && typeof awContext.trigger_label === "string" && labels.some((/** @type {string} */ label) => label.toLowerCase() === awContext.trigger_label.toLowerCase());
-    } catch (error) {
-      core.warning(`Invalid label configuration for command failure status: ${getErrorMessage(error)}`);
-      return false;
-    }
-  }
-  return false;
-}
-
-async function publishStatusComment(failureOnly) {
+async function main() {
   try {
-    await createOrReuseStatusComment(context, failureOnly);
+    await createOrReuseStatusComment(context);
   } catch (error) {
     const errorMessage = getErrorMessage(error);
     // Don't fail the job - just warn since this is not critical
     core.warning(`Failed to create comment with workflow link: ${errorMessage}`);
   }
-}
-
-async function main() {
-  await publishStatusComment(false);
-}
-
-async function postFailureStatusComment() {
-  await publishStatusComment(true);
 }
 
 /**
@@ -476,12 +427,11 @@ async function postDiscussionComment(discussionNumber, commentBody, replyToNodeI
  *   eventRepo: { owner: string, repo: string };
  *   workflowEmoji?: string;
  * }|null} [invocationContext=null] - Invocation context overrides for event payload, repo, and emoji
- * @param {string} [body] - Fixed failure notice; default is the started message
  */
-async function addCommentWithWorkflowLink(endpoint, runUrl, eventName, invocationContext = null, body) {
+async function addCommentWithWorkflowLink(endpoint, runUrl, eventName, invocationContext = null) {
   const eventPayload = invocationContext?.eventPayload || context.payload;
   const eventRepo = invocationContext?.eventRepo || context.repo;
-  const commentBody = body ?? buildCommentBody(eventName, runUrl, undefined, invocationContext?.workflowEmoji);
+  const commentBody = buildCommentBody(eventName, runUrl, undefined, invocationContext?.workflowEmoji);
 
   if (eventName === "discussion") {
     if (typeof endpoint !== "string") {
@@ -516,4 +466,4 @@ async function addCommentWithWorkflowLink(endpoint, runUrl, eventName, invocatio
   return setCommentOutputs(createResponse.data.id, createResponse.data.html_url, eventRepo);
 }
 
-module.exports = { main, postFailureStatusComment, addCommentWithWorkflowLink, buildCommentBody, postDiscussionComment, createOrReuseStatusComment, parseDiscussionEndpoint };
+module.exports = { main, addCommentWithWorkflowLink, buildCommentBody, postDiscussionComment, createOrReuseStatusComment, parseDiscussionEndpoint };

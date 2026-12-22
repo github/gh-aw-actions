@@ -2,7 +2,7 @@
 /// <reference types="@actions/github-script" />
 
 const { createReportIssue, renderIssueParameters } = require("./issue_report.cjs");
-const { PLANNING_STATUS_HEADERS, isDraftIssueStatusName, resolvePlanningStatus, verifyPlanningStatus, planningStatusSnapshot } = require("./planning_status.cjs");
+const { PLANNING_STATUS_HEADERS, resolvePlanningStatus, verifyPlanningStatus, planningStatusSnapshot } = require("./planning_status.cjs");
 const { normalizeReportText, normalizeReportTitle } = require("./report_ast.cjs");
 const { parseReportMarkdown } = require("./report_markdown.cjs");
 const { renderSizedReport } = require("./report_size.cjs");
@@ -18,7 +18,7 @@ const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_help
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { removeDuplicateTitleFromDescription } = require("./remove_duplicate_title.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { ERR_API, ERR_PERMISSION, ERR_VALIDATION } = require("./error_codes.cjs");
+const { ERR_API, ERR_VALIDATION } = require("./error_codes.cjs");
 const { withRetry, RATE_LIMIT_RETRY_CONFIG } = require("./error_recovery.cjs");
 const { renderTemplateFromFile } = require("./messages_core.cjs");
 const { MAX_SUB_ISSUES, getSubIssueCount, linkSubIssue } = require("./sub_issue_helpers.cjs");
@@ -234,11 +234,10 @@ async function searchForExistingParent(githubClient, owner, repo, markerComment)
  * @param {string[]} params.labels - Labels to apply to parent issue
  * @param {string} params.workflowName - Workflow name
  * @param {string} params.workflowSourceURL - URL to the workflow source
- * @param {{id: number, name: string, category: string}} [params.planningStatus] - Enforced initial status
  * @param {number} [params.expiresHours=0] - Hours until expiration (0 means no expiration)
  * @returns {Promise<number|null>} - Parent issue number or null if creation failed
  */
-async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, titlePrefix, labels, workflowName, workflowSourceURL, planningStatus, expiresHours = 0 }) {
+async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, titlePrefix, labels, workflowName, workflowSourceURL, expiresHours = 0 }) {
   const markerComment = `<!-- gh-aw-group: ${groupId} -->`;
 
   // Search for existing parent issue with the group marker
@@ -250,11 +249,10 @@ async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, tit
 
   // No suitable parent issue found, create a new one
   core.info(`Creating new parent issue for group: ${groupId}`);
-  let parentIssue;
   try {
     const template = createParentIssueTemplate(groupId, titlePrefix, workflowName, workflowSourceURL, expiresHours);
     template.children.push(...parseReportMarkdown(appendExecutionProvenance("", workflowName, ""), { allowMetadata: true, agentTainted: false }));
-    ({ data: parentIssue } = await withRetry(
+    const { data: parentIssue } = await withRetry(
       () =>
         createReportIssue(
           githubClient,
@@ -263,26 +261,19 @@ async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, tit
             repo,
             title: template.title,
             labels: labels,
-            ...(planningStatus ? { status: planningStatus.name, headers: PLANNING_STATUS_HEADERS } : {}),
           },
           template
         ),
       { initialDelayMs: 15000, maxDelayMs: 45000, jitterMs: 10000 },
       `create_parent_issue for group ${groupId}`
-    ));
+    );
+
+    core.info(`Created new parent issue #${parentIssue.number}: ${parentIssue.html_url}`);
+    return parentIssue.number;
   } catch (error) {
     core.error(`Failed to create parent issue: ${getErrorMessage(error)}`);
     return null;
   }
-  if (planningStatus) {
-    try {
-      verifyPlanningStatus(parentIssue, planningStatus);
-    } catch (error) {
-      throw new Error(`${ERR_API}: Parent issue ${owner}/${repo}#${parentIssue.number} was created, but its planning status was not applied: ${getErrorMessage(error)}`, { cause: error });
-    }
-  }
-  core.info(`Created new parent issue #${parentIssue.number}: ${parentIssue.html_url}`);
-  return parentIssue.number;
 }
 
 /**
@@ -921,19 +912,19 @@ async function main(config = {}) {
     const repoResult = resolveAndValidateRepo(message, defaultTargetRepo, allowedRepos, "issue");
     if (!repoResult.success) {
       core.warning(`Skipping issue: ${repoResult.error}`);
-      return repoResult;
+      return {
+        success: false,
+        error: repoResult.error,
+      };
     }
     const { repo: qualifiedItemRepo, repoParts } = repoResult;
     let planningStatus;
-    const planningStatusSelector = config.draft === true ? "Draft" : message.planning_status !== undefined ? message.planning_status : config.planning_status;
+    const planningStatusSelector = message.planning_status !== undefined ? message.planning_status : config.planning_status;
     if (planningStatusSelector !== undefined) {
       try {
-        planningStatus = await resolvePlanningStatus(githubClient, repoParts.owner, repoParts.repo, planningStatusSelector, config.allowed_statuses || [], { initial: true, allowDraft: config.allow_draft === true });
+        planningStatus = await resolvePlanningStatus(githubClient, repoParts.owner, repoParts.repo, planningStatusSelector, config.allowed_statuses || [], true);
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
-      }
-      if (config.draft === false && isDraftIssueStatusName(planningStatus.name)) {
-        return { success: false, error: `${ERR_PERMISSION}: Draft is not allowed with safe-outputs.create-issue.draft: false` };
       }
     }
 
@@ -1444,18 +1435,7 @@ async function main(config = {}) {
             // Build the set of all issue numbers created in this run (including the current
             // one) so that previously-created issues are not incorrectly closed.
             const currentRunIssueNumbers = new Set(createdIssues.filter(i => i._repo === qualifiedItemRepo).map(i => i.number));
-            const closedIssues = await closeOlderIssues(
-              githubClient,
-              repoParts.owner,
-              repoParts.repo,
-              workflowId,
-              { number: issue.number, html_url: issue.html_url },
-              workflowName,
-              runUrl,
-              callerWorkflowId,
-              closeOlderKey,
-              currentRunIssueNumbers
-            );
+            const closedIssues = await closeOlderIssues(github, repoParts.owner, repoParts.repo, workflowId, { number: issue.number, html_url: issue.html_url }, workflowName, runUrl, callerWorkflowId, closeOlderKey, currentRunIssueNumbers);
             if (closedIssues.length > 0) {
               core.info(`Closed ${closedIssues.length} older issue(s)`);
             }
@@ -1479,23 +1459,17 @@ async function main(config = {}) {
           // Not in cache, find or create parent
           // Parent issue expires 1 day (24 hours) after sub-issues
           const parentExpiresHours = expiresHours > 0 ? expiresHours + 24 : 0;
-          try {
-            groupParentNumber = await findOrCreateParentIssue({
-              githubClient: githubClient,
-              groupId,
-              owner: repoParts.owner,
-              repo: repoParts.repo,
-              titlePrefix,
-              labels,
-              workflowName,
-              workflowSourceURL,
-              planningStatus: config.draft === true ? planningStatus : undefined,
-              expiresHours: parentExpiresHours,
-            });
-          } catch (error) {
-            const parentError = getErrorMessage(error);
-            return { success: false, error: artifactFailure ? `${artifactFailure.error}; ${parentError}` : parentError, repo: qualifiedItemRepo, number: issue.number, url: issue.html_url, id: issue.id };
-          }
+          groupParentNumber = await findOrCreateParentIssue({
+            githubClient: githubClient,
+            groupId,
+            owner: repoParts.owner,
+            repo: repoParts.repo,
+            titlePrefix,
+            labels,
+            workflowName,
+            workflowSourceURL,
+            expiresHours: parentExpiresHours,
+          });
 
           if (groupParentNumber) {
             // Cache the parent issue number for this group
