@@ -31,7 +31,7 @@ import (
 //go:embed js/parse_claude_log.cjs js/parse_codex_log.cjs js/parse_copilot_log.cjs js/parse_gemini_log.cjs
 //go:embed js/parse_custom_log.cjs js/parse_pi_log.cjs js/parse_opencode_log.cjs js/parse_goose_log.cjs
 //go:embed js/parse_agy_log.cjs
-//go:embed js/agent_session.cjs js/agent_session_render.cjs js/claude_session.cjs
+//go:embed js/agent_session.cjs js/agent_session_render.cjs js/claude_session.cjs js/tool_exit_code.cjs
 //go:embed js/provider_refusal.cjs
 //go:embed js/codex_session.cjs js/codex_log_framing.cjs js/copilot_session.cjs
 //go:embed js/copilot_workflow_events.cjs js/dynamic_workflow_session.cjs
@@ -52,7 +52,20 @@ import (
 //go:embed js/staged_blob_reader.cjs js/commit_sha_helpers.cjs
 //go:embed js/otlp_header_helpers.cjs
 //go:embed js/strict_json.cjs js/lock_file_headers.cjs js/wire_shapes.cjs js/wire_shapes.schema.json
-//go:embed js/work_queue_client.cjs
+//go:embed js/work_queue_client.cjs js/work_queue.cjs js/work_queue_codec.cjs js/work_queue_schema.cjs js/work_queue_schema_generated.json
+//go:embed js/work_queue_runtime.cjs js/work_queue_runtime_schema.cjs js/work_queue_runtime_schema_generated.json js/work_queue_telemetry.cjs
+//go:embed js/work_queue_adapters.cjs js/work_queue_adapter_files.cjs js/work_queue_backoff.cjs js/work_queue_checkpoint.cjs js/work_queue_claim.cjs
+//go:embed js/work_queue_control.cjs js/work_queue_dispatcher.cjs js/work_queue_effects.cjs js/work_queue_finish.cjs js/work_queue_garbage.cjs
+//go:embed js/work_queue_git_store.cjs js/work_queue_graph.cjs js/work_queue_host.cjs js/work_queue_intents.cjs js/work_queue_issue_messages.cjs
+//go:embed js/work_queue_issues.cjs js/work_queue_lifecycle.cjs js/work_queue_memory.cjs js/work_queue_operation.cjs js/work_queue_plan.cjs
+//go:embed js/work_queue_projection.cjs js/work_queue_reconcile.cjs js/work_queue_replay.cjs js/work_queue_request.cjs js/work_queue_selection.cjs
+//go:embed js/work_queue_snapshot.cjs js/work_queue_store.cjs js/work_queue_summary.cjs js/work_queue_validate.cjs
+//go:embed js/check_permissions_utils.cjs js/compact_numbers.cjs js/continuation_admission_authorizer.cjs js/dispatch_workflow_transport.cjs
+//go:embed js/execution_provenance.cjs js/firewall_blocked_domains.cjs js/gateway_difc_filtered.cjs js/generate_footer.cjs js/github_host.cjs
+//go:embed js/is_truthy.cjs js/issue_report.cjs js/messages_core.cjs js/messages_footer.cjs js/messages_run_status.cjs js/missing_messages_helper.cjs
+//go:embed js/model_attribution.cjs js/normalize_branch_name.cjs js/otlp.cjs js/pre_activation_summary.cjs js/render_template.cjs
+//go:embed js/report_markdown.cjs js/report_redaction.cjs js/report_size.cjs js/request_continuation_routes.cjs js/template_branch.cjs
+//go:embed js/threat_detection_warning.cjs
 //go:embed js/aw_context.cjs js/experiment_helpers.cjs
 //go:embed js/webhook_context.cjs js/provider_issue_webhook.cjs js/webhook_resource.cjs js/github_event_info.cjs
 //go:embed js/connector_webhook.cjs js/event_predicate.cjs
@@ -72,6 +85,7 @@ import (
 //go:embed js/routing_analytics.cjs js/routing_observation.cjs js/resolve_model_alias.cjs js/provider_names.cjs js/awf_wire_model.cjs
 //go:embed js/awf_model_routing.cjs js/model_routing_engines.json js/awf_reflect.cjs js/awf_reflect_paths.cjs js/copilot_sdk_multi_provider.cjs js/model_fallback.cjs
 //go:embed js/routing_firewall_paths.cjs
+//go:embed js/routing_judge_observations.cjs js/evals_constants.cjs
 //go:embed js/parse_kiro_log.cjs
 //go:embed js/parse_deepseek_log.cjs
 //go:embed js/parse_pydantic_log.cjs
