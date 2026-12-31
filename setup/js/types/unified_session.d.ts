@@ -232,6 +232,16 @@ export interface ModelRoutingData {
   rankedChoices?: ModelRoutingRankedChoice[];
   eligibleChoices?: JsonValue;
   catalogueOverlap?: JsonValue;
+  /**
+   * How many times AWF asked the routing provider for its model list; absent on older AWF releases.
+   * @asType integer @minimum 1 @maximum 9007199254740991
+   */
+  modelListAttempts?: number;
+  /**
+   * What the run ended up with, such as `loaded`, `empty`, `error`, or `auth_rejected`; absent on older AWF releases.
+   * @pattern ^[A-Za-z0-9_.:-]{1,64}$
+   */
+  modelListResult?: string;
   selectedEndpoint?: JsonValue;
   requestedEndpoint?: JsonValue;
   upstreamEndpoint?: JsonValue;
@@ -302,17 +312,31 @@ export interface FirewallAdaptiveRoutingData {
     attempt: number;
   };
   generation?: string | null;
-  mode?: "observe" | "live" | null;
+  mode?: "live" | null;
   scope?: string | null;
-  role?: "observe" | "serve" | "test" | "probe" | "ordinary";
+  role?: "serve" | "test" | "ordinary";
   exploreAllowed?: boolean;
   selected?: string;
   ordinary?: string;
-  would?: string | null;
   incumbent?: FirewallAdaptiveRoutingIncumbent | null;
   costs?: Record<string, FirewallAdaptiveRoutingCost>;
   concurrency?: FirewallAdaptiveRoutingConcurrency | null;
-  reason?: string;
+  reason?:
+    | "summary_missing"
+    | "invalid_evidence"
+    | "selection_rejected"
+    | "router_fallback"
+    | "incumbent_chosen"
+    | "incumbent_switched"
+    | "no_challenger"
+    | "explore_denied"
+    | "attempt_not_first"
+    | "no_turn"
+    | "challenger_hopeful_clears_need"
+    | "lower_effort"
+    | "go_down"
+    | "go_up"
+    | "next_model";
 }
 
 /** Host-owned AWF agent runtime termination outcome from protected `api-proxy-logs/agent-runtime/host-outcome.json`. */
@@ -765,14 +789,10 @@ export interface GraderResultData extends GraderMeasurementData {
   results?: GraderMeasurementData[];
 }
 
-export type RoutingObservationName = "access" | "prereq" | "policy" | "delivery" | "recovered" | "gap" | "progress" | "limit" | "noop";
-export type RoutingObservationAnswer = "YES" | "NO" | "UNKNOWN" | "UNAVAILABLE";
-
 export interface EvalResultData {
   id?: JsonValue;
   answer?: JsonValue;
-  observations?: Record<RoutingObservationName, RoutingObservationAnswer>;
-  limitAnswer?: RoutingObservationAnswer;
+  limitAnswer?: "YES" | "NO" | "UNKNOWN" | "UNAVAILABLE";
   recordedLimit?: "credits" | "other";
   model?: JsonValue;
   error?: JsonValue;
